@@ -2,12 +2,51 @@
 
 > 文档类型：插件架构、实现约束、故障记录与维护手册  
 > 适用版本：Cocos Creator 3.8.7  
-> 当前插件版本：`1.0.67`
+> 当前插件版本：`1.0.74`
 > 当前文档状态：持续维护  
-> 最近审计：2026-11-13
+> 最近审计：2026-11-18
 > 维护原则：后续每次代码修改前先检查本文档，修改后必须更新“变更记录”“已知问题”和相关实现章节。
 
 ## 1. 文档目的
+
+### 2026-11-18 · `1.0.74` 公共 List 间距随关联实例保存
+
+- 已明确设置的间距写入 Creator 原生 Prefab 实例属性覆盖，以模板组件的本地 fileId 定位。Adapter 在所属组件上记录 Manager 的嵌套字段。缺值时移除对应间距覆盖，让实例从模板继承默认值。
+- 保存复核同时检查自定义列表的单值间距及 Adapter 两个 Manager 的间距。
+
+### 2026-11-18 · `1.0.73` 公共 List 继承 Figma 间距
+
+- 公共 List 使用被替换节点自身明确的自动布局固定间距，按原值写入关联实例。普通横/纵布局支持 `itemSpacing`，含换行间距。GRID 使用独立列间距和行间距。`0` 与字段缺失分开，自动分布不作为固定间距。
+- 按清单精确识别 7 种模板的实际组件字段。Adapter 主轴写 ViewManager，只有独立交叉轴间距才写 LayoutManager；Grid 横纵分开。缺值时新实例沿用默认，复用实例从源 Prefab 读取对应默认值。只修改关联实例。
+
+### 2026-11-18 · `1.0.72` 导入方式决定节点类型
+
+- 导入方式决定下方可用类型。只有「生成」能启用已选的公共 List。切到「PNG 整层」后使用 Sprite / Button，按原 Figma 节点导出图片。公共 List 选择可保存，切回「生成」时恢复。
+- 提交节点名时原位更新属性面板控件，避免从名称输入框点向下拉框时替换该控件。收到重复的空闲状态时保留已显示的节点属性。
+
+### 2026-11-18 · `1.0.71` 公共 List 的导入方式文案
+
+- 已选择公共 List 的节点使用通用「生成」文案，并保留「忽略」选项。公共 List 的类型和具体资源在「节点类型」及二级下拉框中展示。
+
+### 2026-11-18 · `1.0.70` 公共 List 实例原位替换
+
+- 公共 List 的原生 Prefab 实例直接挂到被替换节点原有的父节点，名称取该节点的导入名。继续按原框体适配宽高、保留源资产关联并跳过原图层和图片；普通组件标记引用沿用原规则。
+- 宿主来源记录以原生 `PrefabInstance.fileId` 识别直接实例；模板节点与组件 fileId 保持原值。保存审计核对原生实例链接。更新导入时可替换旧版外层、复用同源实例、切换资源或恢复 Figma 节点。
+
+### 2026-11-18 · `1.0.69` 公共 List 预制体替换
+
+- 节点类型「公共 List 预制体」提供二级下拉框，目录取自用户的 `common_list.json`，包含 7 条名称和精确 AssetDB 路径。选定后策略按 Figma 文件和节点 ID 保存；选项能在单界面及批量界面使用。
+- 导入前将选中的源节点投影为已有 Prefab 引用，优先于本节点的 PNG、切片和组件文本/描述标记。原始图层和后代不参与资源准备或场景生成；自动合并的祖先保留结构以容纳替换。明确选择忽略或整层导入的祖先继续决定其子树是否参与导入。
+- 精确路径关联项目原 Prefab 的 UUID，预检确认路径、类型、Meta 和依赖关系。场景中按替换节点的 Figma 未旋转尺寸乘导入倍率设置实例根的 UITransform，保留源 Prefab 内容、Scale 和链接。普通组件参数引用仍只通过 Scale 适配，Popup 前缀尺寸规则保持。
+
+### 2026-11-16 · `1.0.68` 组件描述标记 Prefab 引用
+
+- 主组件 Description 独立行 `prefab=CommonItemIcon` 可声明项目已有 Prefab，兼容 `prefab:CommonItemIcon`，无需隐藏文字节点或把 TEXT 属性绑定到图层。新入口最终仍归一到 `FigmaNode.prefabName`，共用原有资源预检、规划边界和原生关联实例流程。
+- parser 保留完整文件及 nodes 响应中的 components/componentSets 描述，并按精确 ID 解析。INSTANCE 只查 componentId 对应的组件元数据；COMPONENT 支持自身 description 或同 ID 元数据；直接 COMPONENT_SET 支持自身/同 ID 的组件集描述，不按父组件集向变体或实例继承，也不按名称猜测。
+- 旧有效 prefab TEXT 参数（包括定义默认值）的优先级保持；显式空值禁用引用且不回退描述。描述中的多个不同值拒绝解析；普通说明行、FRAME/TEXT 图层描述不触发。不为标记额外请求远端未发布描述。
+- 迁移：先填写组件描述，再删除未使用的 prefab TEXT 属性，解除该未绑定属性导致的 Figma Invalid assets；仅清空旧属性会阻止描述回退。跨文件库需发布、使用方文件接收更新，然后重新读取；批量列表旧条目需移除重加，不沿用已读取快照。
+- Popup 前缀根宽高、普通实例/母组件各轴 Scale、原 UUID 关联和不透明内部子树均沿用既有行为。此入口不负责把 Figma 主组件内部变化同步到 Cocos 源 Prefab。
+- 验证状态：本轮完整 `npm test` 693/693，含类型、构建与 Cocos/MCP 分发检查；已通过 `deploy:local` 同步 AJ 工程，`-VerifyOnly` 核对 66 个运行文件 SHA-256 一致。未宣称真实 Figma 库发布、目标文件接收更新或业务工程导入已通过。更新扩展后提醒完整重启 Creator，不自动操作用户编辑器。
 
 ### 2026-11-13 · `1.0.67` Button ZoomScale 1.15 与 Figma 母组件倍率
 
@@ -368,7 +407,7 @@ FIGMA_IMPORTER_KNOWLEDGE_BASE.md   本知识库（本文档）
 1. 面板调用 `fetch-document`。
 2. 主进程通过 `parseFigmaSource()` 解析链接：支持 design URL、file URL、原始 file key 和 `node-id`。
 3. `FigmaClient` 使用 Token 请求 `/v1/files/:fileKey`，带重试和取消控制。
-4. `parseDocument()` 规范化所有页面/根节点，并收集字体。
+4. `parseDocument()` 规范化所有页面/根节点，并收集字体。`1.0.68` 在分析节点树前按精确组件 ID 解析 description 中独立行 `prefab=名称` / `prefab:名称`，归一到现有 `prefabName`；完整文件、单节点和 Section 拆分共用解析结果，旧有效 TEXT 参数及显式空值优先。描述只提供已有 Prefab 引用入口，不改变后续 Popup/Scale 写入规则。
 5. 面板显示节点树、动作策略、警告和图片预览；节点名输入框支持回车/失焦保存、Esc 放弃，改名项以强调色标识，搜索同时匹配修改名与 Figma 原名。
 
 ### 6.2 节点动作决策
@@ -481,6 +520,7 @@ Frame 链接的 Prefab 流程是当前最重要的特殊路径：
 | Auto Layout | `Layout` | 不安全的 Wrap/Grid 保留绝对几何 |
 | Clip/Mask | `Mask` | 不给终端 Sprite 误加 Mask |
 | Scroll | `ScrollView → view(Mask) → content(Layout)` | 标准 Cocos 结构 |
+| 手动选择公共 List | 项目已有 Prefab 的关联实例原位替换 | 使用原节点名和宽高，跳过原图层和资源 |
 | Constraints | 不自动添加组件 | 保留绝对几何，Widget 由用户手动配置 |
 | 透明度 | `UIOpacity` | 与 Figma opacity 对应 |
 | 三宫/九宫 | `Sprite.Type.SLICED` | SpriteFrame 写入边界元数据；计算或回读失败时降级为 PNG 整层 `SIMPLE` |
@@ -601,7 +641,7 @@ MCP 不直接调用 `methods[method]`，而是由 `FigmaImporterMcpApi` 显式�
 - 不再显示“导入到当前选中节点”选项；
 - 矢量节点在树中显示“PNG Sprite”，避免误解为父层整层合并；
 - 子树压平只显示“PNG 整层”，不再提供结果相同的“合并子树”选项；
-- PNG 整层节点的类型下拉只显示实际可生成的 `Sprite` / `Button`；切回“生成”时恢复原有 Node/Layout/ScrollView 等类型；
+- 导入方式菜单不随下方节点类型筛选。PNG 整层只显示 `Sprite` / `Button`；切回“生成”恢复 Node/Layout/ScrollView 等类型及已有公共 List 选择；
 - 可编辑的生成节点提供 `Label` / `RichText` 等适用类型；RichText 需要用户明确选择，不通过节点视觉外观猜测；
 - `ignore` 明确忽略整棵子树；九宫/三宫勾选会在面板有效动作中强制 PNG 并抑制后代，避免界面统计与实际 SceneSpec 不一致；
 - 节点行显示统一规划器给出的策略原因和折叠摘要；原有分析风险继续以独立警告行展示，原因与警告均进入悬浮提示；
@@ -611,17 +651,40 @@ MCP 不直接调用 `methods[method]`，而是由 `FigmaImporterMcpApi` 显式�
 
 ## 12. 已知问题与诊断手册
 
-### prefab 参数引用的匹配、尺寸和更新边界（1.0.67）
+公共 List 间距取选中节点自身的固定自动布局间距。没有固定值时使用模板默认值。导入结果若提示间距无法同步，核对清单所选 Prefab 的 List 组件、轴向设置和原生属性覆盖。若整个 Manager 已被覆盖，插件会提示冲突，需要在实例上确认现有设置。
 
-- 必须是组件属性 `prefab`（或其 Figma ID 后缀键），类型 TEXT、值非空；普通名为 prefab 的文字图层不触发。取消参数后重新读取设计再导入可恢复普通节点流程。
+| 公共 List Prefab | 组件与间距字段 |
+| --- | --- |
+| `CommonCustomList` | 根节点 `CommonCustomListView.space`，按列表主轴 |
+| `CommonCustomListEx` | 根节点 `CommonCustomListViewEx.spacing`，按列表主轴 |
+| `CommonListViewGrid` | 根节点 `CommonListViewGrid.spacingX` 和 `spacingY`，分别对应水平和垂直 |
+| `CommonListAdapter`、`CommonListAdapter2` | 根节点脚本 `viewManager.spacing`（主轴）和 `layoutManager.spacing`（独立交叉轴） |
+| `PopupSelectRewardList`、`PopupItemInfoList` | 直接子节点 `node_icon` 的 `cc.Layout.spacingX` 和 `spacingY`，两个 AJ 模板当前都为横向 Layout |
+
+`1.0.73` 的 AJ 导入中，`Panel.prefab` 的 `Frame 1` 在场景里读到并应用 `spacingX=38`，保存重开后恢复为模板的 `40`。原因是脚本属性的实时赋值缺少原生实例覆盖记录。升级到 `1.0.74` 后重新导入，再核对保存重开的值。
+
+`1.0.72` 修复节点下拉框展开时偶尔立即关闭的两条面板刷新路径：节点名编辑失焦提交，或重复的异步空闲通知。预览加载完成只刷新图片状态。
+
+公共 List 节点的导入方式显示「生成」。核对具体绑定时查看「公共 List 预制体」二级下拉框。
+
+用 Frame 链接生成输出 Prefab 时，最外层 Frame 对应宿主 Prefab 的根身份。公共 List 可在该 Frame 内选模块进行原位替换。选中宿主根进行替换时，预检会提示改选 Frame 内的节点。
+
+公共 List 若预检报路径不存在或 AssetDB 尚未就绪，核对二级下拉框所选 Prefab 在项目 `assets` 下的原路径，并等待 Creator 识别资源后重试。插件按清单路径查找，同名资产无法代替缺失路径。
+
+### prefab 描述/参数引用的匹配、尺寸和更新边界（1.0.68）
+
+- 推荐在主组件 Description 独立行写 `prefab=CommonItemIcon`（兼容冒号分隔），不需要隐藏图层。INSTANCE 只读取 componentId 精确匹配的组件元数据描述；COMPONENT 可用自身描述或同 ID 元数据，直接组件集可用自身/同 ID 描述，但不继承给变体或实例。普通说明行、FRAME/TEXT 描述及同名图层不触发，描述多值冲突拒绝解析。
+- 旧组件属性 `prefab`（或其 Figma ID 后缀键）必须为有效 TEXT；实际值及组件定义默认值仍优先，显式空值禁用引用且不回退描述。要恢复普通节点流程，应移除描述标记并移除旧有效参数，或用旧 TEXT 的显式空值关闭，然后重新读取再导入。
+- Figma Invalid assets 若由未绑定的 prefab TEXT 属性引起，迁移时先写描述，再删除未使用的旧属性；保留空属性并不能启用描述引用。跨文件库需发布并由使用方文件接收更新，再重新读取设计。插件不额外查询未发布描述；旧文档会话和旧批量条目不会自动刷新，批量需移除重加。
 - 名称匹配采用 NFKC、大小写不敏感及可选 `.prefab` 后缀；仅排除本次明确输出 URL/来源绑定/pending UUID，不排除整个输出目录。这样源组件与本次同名外层输出可以重复导入，真正多个可用同名来源仍拒绝。
-- `prefab` TEXT 参数值规范化（空白清理、NFKC、大小写不敏感）后以 popup 开头的实际引用，优先按 Figma 未旋转宽高×全局导入倍率设置实例根宽高，PopupCell、PopupWhatever 同样命中，不再额外叠加母组件 ratio。判断不读取 Figma 节点显示名或脚本继承；无参数节点及源 Prefab 资源不改写。创建选项显式关闭 autoAdaptToCreate（类型声明指按 2D/3D 选择组件），不把该选项当作尺寸控制依据。
-- 普通带参数 INSTANCE 的 `ratioX=instance.size.width/mainComponent.size.width`、`ratioY=instance.size.height/mainComponent.size.height`，两轴允许不同；主组件定义自身用 `1×1`。只用未旋转 size，不用旋转后的页面包围盒。母组件先查当前文档，远程定义按 component key → getComponent 元数据 → `meta.file_key/node_id` 定位，不能把组件集或同名节点当作实际母组件。
+- 解析后的引用名称规范化（空白清理、NFKC、大小写不敏感）后以 popup 开头的实际引用，优先按 Figma 未旋转宽高×全局导入倍率设置实例根宽高，PopupCell、PopupWhatever 同样命中，不再额外叠加母组件 ratio。判断不读取 Figma 节点显示名或脚本继承；未触发引用的节点及源 Prefab 资源不改写。创建选项显式关闭 autoAdaptToCreate（类型声明指按 2D/3D 选择组件），不把该选项当作尺寸控制依据。
+- 普通引用 INSTANCE 的 `ratioX=instance.size.width/mainComponent.size.width`、`ratioY=instance.size.height/mainComponent.size.height`，两轴允许不同；主组件定义自身用 `1×1`。只用未旋转 size，不用旋转后的页面包围盒。母组件先查当前文档，远程定义按 component key → getComponent 元数据 → `meta.file_key/node_id` 定位，不能把组件集或同名节点当作实际母组件。这个远端请求只用于缩放几何，不用来补取未发布描述。
 - 各节点 ratio 放在各自 SceneNodeSpec，不写入共享 PrefabAssetSpec；源 Prefab authored Scale 从 `assetManager.loadAny` 返回的 `asset.data` 只读取得并复制 x/y/z。最终 Scale XY=authoredScale XY×ratio XY×importScale，Z 和源镜像保留；普通引用的根 UITransform 宽高不改写，不依赖引擎宽高反推 Figma 倍率。
 - 母组件缺失、无权限、零尺寸、ratio 无效或源 Scale 无法读取时，保持当前 Scale 并提示，不猜倍率、不回退绝对尺寸 fit。首次与复用均重算，缓存只在单次导入内有效，不从上次实例 Scale 累乘；提示回传 main/review/batch。源 UI/Scale 及内部组件不改写。
 - 原生 Scale override 的保存与重开、loadAny 源数据隔离和源文件字节保持已有独立证据，见 `docs/evidence/prefab-scale-creator387.md`；其中旧 fit 函数仅产生测试 Vec3，不能作为新母组件 REST 解析/倍率链路的真机端到端证据。
 - 来源记录丢失、附件 instance ID 改变、手工嵌套实例或旧受管节点包含未知业务组件时拒绝认领/删除；按报告原因处理后重试，不按节点名称猜归属。
 - 原生创建必须提供 `type: cc.Prefab`，否则 Creator 会解除原关联。隔离 Creator 3.8.7 的创建、尺寸覆盖、保存及重开证据见 `docs/evidence/prefab-reference-creator387.md`。用户业务脚本与最终画面仍需在升级后实际导入验收。
+- 描述和参数都只选择现有 Cocos Prefab；引用后跳过 Figma 节点视觉和内部子树，不自动改写引擎源 Prefab。Figma 库主组件内部更新与 Cocos 源模板更新是独立步骤，不把本入口称为跨文件内部同步。
 
 ### 指定本地目录有同名资源却仍另建（1.0.64）
 
@@ -807,6 +870,20 @@ Round-trip 区域与普通导入按钮保持代码隔离；首次 Pair 只建立
 
 ## 13. 测试与质量门禁
 
+`1.0.74` 本轮验证状态（2026-11-18）：完整 `npm test` 741/741，Cocos 和 MCP 分发检查通过。用 AJ 源资产核对 7 个模板的字段路径和归属。在隔离 Creator 3.8.7 工程中，普通脚本字段与嵌套 Manager 字段在保存重开后保留 `38/17`，缺值回源的后续保存重开为 `40/6`，源 Prefab 和 Meta 哈希一致。AJ 扩展已同步并核对 68 个运行文件哈希，项目原 `Panel.prefab` 待用户重启 Creator 后重新导入验收。
+
+`1.0.73` 本轮验证状态（2026-11-18）：完整 `npm test` 736/736，Cocos 和 MCP 分发检查通过。验证固定值和零、缺值、原始数值、网格与 Adapter 轴向、实例复用恢复模板默认及源数据只读。AJ 现有扩展已同步，`deploy:local -- -VerifyOnly` 核对 68 个运行文件哈希。AJ 的实际验收发现间距未保存，见 `1.0.74`。
+
+`1.0.72` 本轮验证状态（2026-11-18）：完整 `npm test` 725/725，Cocos 和 MCP 分发检查通过。覆盖导入方式优先、PNG 资源恢复、List 记忆和重开恢复，以及改名、进度通知和预览完成时下拉控件身份保持。已同步 AJ 现有扩展，`deploy:local -- -VerifyOnly` 核对 67 个运行文件哈希。
+
+`1.0.71` 本轮验证状态（2026-11-18）：完整 `npm test` 720/720，已确认公共 List 使用「生成」文案。已同步 AJ 现有扩展，`deploy:local -- -VerifyOnly` 核对 67 个运行文件哈希。
+
+`1.0.70` 本轮验证状态（2026-11-18）：完整 `npm test` 720/720，Cocos 和 MCP 分发检查通过。覆盖实例原位命名、宽高、旧外层清理、重开后的身份复用、切换和保存文件审计。已更新 AJ 现有扩展，`deploy:local -- -VerifyOnly` 核对 67 个运行文件哈希。业务工程实际导入待重启后验收。
+
+`1.0.69` 本轮验证状态（2026-11-18）：完整 `npm test` 709/709，Cocos 和 MCP 分发检查通过。覆盖二级选择、缺选拦截、切换恢复、跨 Frame 保存、精确路径及同名隔离、实例宽高和资源跳过。已同步 AJ 现有插件目录，`deploy:local -- -VerifyOnly` 确认 67 个运行文件哈希一致。业务项目导入待重启后验收。
+
+`1.0.68` 本轮验证状态（2026-11-16）：完整 `npm test` 693/693，含类型、清理构建与 Cocos/MCP 分发检查；AJ 工程 66 个运行文件部署及 `-VerifyOnly` SHA-256 校验通过。新增回归覆盖完整文件及 nodes 元数据、同文件/跨文件实例精确 ID、组件集不继承、旧 TEXT 优先与空值禁用、冲突拒绝、Section/Frame 拆分及旧 Popup/Scale 行为。真实 Figma 库发布、使用方接收更新与用户业务工程导入尚需现场验收，不以既有原生 Prefab 探针替代。
+
 标准命令：
 
 ```bash
@@ -945,6 +1022,40 @@ npm test
 | Round-trip 面板暂时关闭但不删除实现 | 当前优先稳定单向导入，同时保留后续恢复双向能力 | 模板功能开关设为关闭，卡片隐藏且不可交互；主进程消息、协议、ledger 与测试继续保留 |
 
 ## 16. 变更记录
+
+### 2026-11-18 · `1.0.74` · 持久化公共 List 间距
+
+- 在有固定 Figma 间距时记录精确的实例属性覆盖。复用实例时按模板恢复缺值并清理对应的旧覆盖，保留其他实例属性记录。
+
+### 2026-11-18 · `1.0.73` · 公共 List 读取 Figma 固定间距
+
+- 解析显式横、纵和网格间距，向所选 List 的关联实例应用数值，缺省值按源模板恢复。
+
+### 2026-11-18 · `1.0.72` · 导入方式优先
+
+- 面板、插件主进程和 MCP 统一以导入方式决定公共 List 是否生效，切换 PNG 时保留预制体设置供生成模式恢复。
+- 改名和重复空闲通知保留当前节点下拉框，避免刷新时打断选择。
+
+### 2026-11-18 · `1.0.71` · 恢复公共 List 导入方式的通用文案
+
+- 节点树和属性面板共用「生成」显示；公共 List 原位替换沿用现有类型和资源选择。
+
+### 2026-11-18 · `1.0.70` · 公共 List 实例原位替换
+
+- 原生关联实例承接原节点的名称、几何和层级位置。新增直接实例身份记录及保存审计，重导入可从旧版外层结构迁移。
+
+### 2026-11-18 · `1.0.69` · 公共 List 预制体替换
+
+- 实现节点类型和二级下拉选择、持久化、批量导入与 MCP 策略表示。沿用原生 Prefab 预检及关联流程，实例根按源节点框体适配，并在资源准备前截断原 Figma 内容。
+
+### 2026-11-16 · `1.0.68` · 组件 Description 标记引用现有 Prefab
+
+- 变更：新增独立行 `prefab=CommonItemIcon` / `prefab:CommonItemIcon` 描述入口，无需为 prefab TEXT 参数建立隐藏图层；旧有效 TEXT 优先，空值禁用不回退。
+- 原因：用户只需识别组件并关联引擎已有 Prefab，未绑定 TEXT 属性会触发 Figma Invalid assets，添加隐藏节点增加维护负担。
+- 影响模块：parser/DocumentSession 元数据归一及对应回归；单节点、完整文件和批量共用 prefabName，原资源预检、UUID、Popup/Scale 和内部保留语义保持。
+- 已知限制或迁移：实例只接受 componentId 精确描述；组件集描述不向变体/实例继承；不额外抓取未发布描述。先填写描述再删除未使用的旧 TEXT 属性，发布库并由目标文件接收后重新读取；旧批量条目移除重加。该入口不自动同步引擎源 Prefab 内部。
+- 验证命令/结果：`npm test` 693/693，含完整构建、类型与 Cocos/MCP 分发检查；`npm.cmd run deploy:local` 和 `npm.cmd run deploy:local -- -VerifyOnly` 通过，66 个运行文件 SHA-256 一致。旧 1.0.67 完整备份保留于忽略目录 `node_modules/.local-deploy/backup-20261116-120601-e3ee97`。
+- Cocos/Figma 实机验证：本轮库发布、目标文件接收更新和业务工程导入未宣称通过；既有 1.0.65/1.0.67 原生探针的证据范围不变。
 
 ### 2026-11-13 · `1.0.67` · Button ZoomScale 1.15 与 Figma 母组件倍率
 

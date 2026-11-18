@@ -64,7 +64,8 @@ export async function resolvePrefabComponentScales(
                 const payload = await api.getNode(fileKey, nodeId);
                 const value = record(record(payload.nodes)[nodeId]);
                 const source = parseNode({ ...record(value.document), children: [],
-                    componentProperties: undefined, componentPropertyDefinitions: undefined });
+                    componentProperties: undefined, componentPropertyDefinitions: undefined,
+                    description: undefined });
                 if (!source || source.id !== nodeId || source.type !== 'COMPONENT') {
                     throw new ComponentScaleError('未读取到身份一致的 Figma 母组件');
                 }

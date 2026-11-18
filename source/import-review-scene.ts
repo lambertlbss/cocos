@@ -26,6 +26,7 @@ function recordColor(properties: ReviewComponent['properties'], component: any, 
     if (color) properties[key] = ['r', 'g', 'b', 'a'].map((channel) => color[channel]).join(',');
 }
 export function reviewManagedComponentIds(root: any, nodeMap: Record<string, string>, classes: any[]): string[] {
+    if (nativePrefabIdentity(root)) return [];
     const mapped = new Set(Object.values(nodeMap));
     const ids: string[] = [];
     walk(root, (node) => {
@@ -53,8 +54,9 @@ export function captureReviewScene(
     }
     const managed = new Set(managedIds);
     const nodes: ReviewNode[] = [];
+    const linkedRoot = Boolean(nativePrefabIdentity(root));
     walk(root, (node, depth) => {
-        const nested = isInsideNestedPrefab(node, root);
+        const nested = linkedRoot || isInsideNestedPrefab(node, root);
         const ui = node.getComponent(cc.UITransform);
         const rotation = node.eulerAngles ?? node.euler;
         const recorded: ReviewComponent[] = components(node).map((component, index) => {
@@ -79,6 +81,18 @@ export function captureReviewScene(
                 const value = component[key];
                 if (typeof value === 'number') properties[key] = number(value);
                 else if (typeof value === 'string' || typeof value === 'boolean') properties[key] = value;
+            }
+            if (type === 'CommonCustomListView' && Number.isFinite(component.space)) {
+                properties.space = number(component.space);
+            }
+            if (type === 'CommonCustomListViewEx' && Number.isFinite(component.spacing)) {
+                properties.spacing = number(component.spacing);
+            }
+            if (type === 'CommonListAdapter' || type === 'CommonListAdapter2') {
+                for (const key of ['viewManager', 'layoutManager']) {
+                    const spacing = component[key]?.spacing;
+                    if (Number.isFinite(spacing)) properties[`${key}.spacing`] = number(spacing);
+                }
             }
             for (const key of ['spriteFrame', 'font', 'normalSprite', 'pressedSprite', 'hoverSprite', 'disabledSprite']) {
                 if (key in component) properties[key] = assetId(component[key]);

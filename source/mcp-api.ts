@@ -3,7 +3,9 @@ import { isAbsolute } from 'path';
 import { normalizeImportAction } from './import-actions';
 import { parseFigmaSource } from './figma/url';
 import { sanitizeNodeName } from './node-name';
+import { commonListPrefabForUrl } from './common-list';
 import {
+    applyCommonListPreview,
     effectiveKindForNode,
     resolveEffectiveActions,
     smartActionForNode,
@@ -111,6 +113,7 @@ const NODE_KINDS = new Set<NodeKind>([
     'button',
     'scrollView',
     'layout',
+    'commonList',
 ]);
 
 function record(value: unknown): Record<string, unknown> {
@@ -203,6 +206,7 @@ function importRequestFingerprint(
             nineSlice: item.nineSlice,
             explicit: item.explicit === true,
             name: item.name ?? null,
+            commonListPrefab: item.commonListPrefab ?? null,
         })),
     });
 }
@@ -233,6 +237,7 @@ function defaultOverride(node: TreeNodeDto): ImportOverride {
         kind: node.kind,
         nineSlice: node.patchCandidate,
         explicit: false,
+        ...(node.commonListPrefab ? { commonListPrefab: node.commonListPrefab } : {}),
     };
 }
 
@@ -240,31 +245,59 @@ function overrideMap(document: PluginDocumentDto): Map<string, ImportOverride> {
     return new Map(document.nodeOverrides.map((item) => [item.id, { ...item }]));
 }
 
-function resolvedImportOverrides(document: PluginDocumentDto, settings: ImportSettings): ImportOverride[] {
-    const nodes = indexTree(document.tree).map((item) => item.node);
+/** Match the panel's selected-Prefab boundaries before resolving suppression. */
+function resolvedNodePreview(document: PluginDocumentDto, settings: ImportSettings) {
+    const original = indexTree(document.tree);
     const saved = overrideMap(document);
     const preferredActions = new Map<string, ImportAction>();
-    const forcedRenderIds = new Set<string>();
-    for (const node of nodes) {
+    const explicitIds = new Set<string>();
+    const renamedIds = new Set<string>();
+    const listSelections = new Map<string, string>();
+    for (const { node } of original) {
         const current = saved.get(node.id);
-        preferredActions.set(
-            node.id,
-            current?.explicit === true ? normalizeImportAction(current.action) : smartActionForNode(node),
-        );
+        const action = current?.explicit === true ? normalizeImportAction(current.action) : smartActionForNode(node);
+        preferredActions.set(node.id, action);
+        if (current?.explicit === true) explicitIds.add(node.id);
+        if (current?.name) renamedIds.add(node.id);
+        const kind = current?.explicit === true ? current.kind : node.kind;
+        const selection = commonListPrefabForUrl(current?.commonListPrefab ?? node.commonListPrefab);
+        if (selection && (kind === 'commonList' || (current?.explicit && action !== 'generate'))) {
+            listSelections.set(node.id, selection.url);
+        }
+    }
+    const preview = applyCommonListPreview(document.tree, preferredActions, listSelections, explicitIds);
+    const all = indexTree(preview.tree);
+    const forcedRenderIds = new Set<string>();
+    for (const { node } of all) {
+        const current = saved.get(node.id);
         const nineSlice = current?.explicit === true ? current.nineSlice : node.patchCandidate;
         if (nineSlice && node.patchCandidate) forcedRenderIds.add(node.id);
     }
-    const effective = resolveEffectiveActions(document.tree, preferredActions, forcedRenderIds,
-        undefined, undefined, settings.importHiddenLayers !== false);
-    return nodes.map((node) => {
+    const effective = resolveEffectiveActions(preview.tree, preview.preferredActions, forcedRenderIds,
+        explicitIds, renamedIds, settings.importHiddenLayers !== false);
+    return { all, saved, preferredActions: preview.preferredActions, effective };
+}
+
+function selectedCommonList(node: TreeNodeDto, current?: ImportOverride): string | undefined {
+    return commonListPrefabForUrl(current?.commonListPrefab ?? node.commonListPrefab)?.url;
+}
+
+function resolvedImportOverrides(document: PluginDocumentDto, settings: ImportSettings): ImportOverride[] {
+    const { all, saved, effective } = resolvedNodePreview(document, settings);
+    return all.map(({ node }) => {
         const current = saved.get(node.id);
+        const commonListPrefab = selectedCommonList(node, current);
+        const action = effective.actions.get(node.id) ?? smartActionForNode(node);
+        const kind = current?.explicit === true ? current.kind : node.kind;
         return {
             id: node.id,
-            action: effective.actions.get(node.id) ?? smartActionForNode(node),
-            kind: current?.explicit === true ? current.kind : node.kind,
-            nineSlice: current?.explicit === true ? current.nineSlice : node.patchCandidate,
+            action,
+            kind,
+            nineSlice: commonListPrefab && action === 'generate' && kind === 'commonList'
+                ? false : current?.explicit === true ? current.nineSlice : node.patchCandidate,
             explicit: current?.explicit === true,
             ...(current?.name ? { name: current.name } : {}),
+            ...(commonListPrefab ? { commonListPrefab } : {}),
         };
     });
 }
@@ -399,7 +432,7 @@ export class FigmaImporterMcpApi {
     private async listNodes(params: unknown): Promise<unknown> {
         const input = record(params);
         const { session, document, state } = await this.currentDocument(input);
-        const all = indexTree(document.tree);
+        const { all, saved: overrides, preferredActions, effective } = resolvedNodePreview(document, state.settings);
         const byId = new Map(all.map((item) => [item.node.id, item]));
         const rootNodeId = typeof input.rootNodeId === 'string' && input.rootNodeId.trim()
             ? input.rootNodeId.trim()
@@ -413,25 +446,6 @@ export class FigmaImporterMcpApi {
         const actions = optionalStringArray(input.actions, 'actions');
         const kinds = optionalStringArray(input.kinds, 'kinds');
         const warningOnly = input.warningOnly === true;
-        const overrides = overrideMap(document);
-        const preferredActions = new Map<string, ImportAction>();
-        const forcedRenderIds = new Set<string>();
-        for (const item of all) {
-            const saved = overrides.get(item.node.id);
-            const preferred = saved?.explicit === true
-                ? normalizeImportAction(saved.action)
-                : smartActionForNode(item.node);
-            preferredActions.set(
-                item.node.id,
-                preferred,
-            );
-            const nineSlice = saved?.explicit === true ? saved.nineSlice : item.node.patchCandidate;
-            if (nineSlice && item.node.patchCandidate) {
-                forcedRenderIds.add(item.node.id);
-            }
-        }
-        const effective = resolveEffectiveActions(document.tree, preferredActions, forcedRenderIds,
-            undefined, undefined, state.settings.importHiddenLayers !== false);
         const rootDepth = rootItem?.depth ?? 0;
         const descendants = rootItem
             ? new Set(indexTree([rootItem.node]).map((item) => item.node.id))
@@ -446,7 +460,9 @@ export class FigmaImporterMcpApi {
                 item.node,
                 saved?.explicit === true ? saved.kind : item.node.kind,
                 action,
-                saved?.explicit === true ? saved.nineSlice : item.node.patchCandidate,
+                selectedCommonList(item.node, saved) && action === 'generate'
+                    && (saved?.explicit === true ? saved.kind : item.node.kind) === 'commonList'
+                    ? false : saved?.explicit === true ? saved.nineSlice : item.node.patchCandidate,
             );
             if (search && !`${item.node.name}\n${cocosName}\n${item.path.join('/')}`.toLocaleLowerCase().includes(search)) return false;
             if (types && !types.includes(item.node.type)) return false;
@@ -474,6 +490,7 @@ export class FigmaImporterMcpApi {
                     nineSlice: item.nineSlice,
                     explicit: item.explicit === true,
                     name: item.name ?? null,
+                    commonListPrefab: item.commonListPrefab ?? null,
                 })),
         });
         const offset = decodeCursor(input.cursor, session.id, session.revision, queryHash);
@@ -482,7 +499,10 @@ export class FigmaImporterMcpApi {
             const saved = overrides.get(item.node.id);
             const preferredAction = preferredActions.get(item.node.id) ?? smartActionForNode(item.node);
             const action = effective.actions.get(item.node.id) ?? preferredAction;
-            const nineSlice = saved?.explicit === true ? saved.nineSlice : item.node.patchCandidate;
+            const commonListPrefab = selectedCommonList(item.node, saved);
+            const configuredKind = saved?.explicit === true ? saved.kind : item.node.kind;
+            const nineSlice = commonListPrefab && action === 'generate' && configuredKind === 'commonList'
+                ? false : saved?.explicit === true ? saved.nineSlice : item.node.patchCandidate;
             return {
                 nodeId: item.node.id,
                 parentNodeId: item.parentNodeId,
@@ -512,6 +532,7 @@ export class FigmaImporterMcpApi {
                 reason: saved?.explicit === true ? 'user-override' : item.node.reason,
                 fold: saved?.explicit === true || Boolean(saved?.name) ? undefined : item.node.fold,
                 warning: item.node.warning,
+                ...(commonListPrefab ? { commonListPrefab } : {}),
             };
         });
         const nextOffset = offset + page.length;
@@ -726,6 +747,32 @@ export class FigmaImporterMcpApi {
                 if (typeof item.nineSlice !== 'boolean') throw new McpBridgeError('INVALID_REQUEST', `节点 ${nodeId} 的 nineSlice 必须是布尔值。`);
                 current.nineSlice = item.nineSlice;
                 strategyChanged = true;
+            }
+            if (item.commonListPrefab !== undefined) {
+                const selection = commonListPrefabForUrl(item.commonListPrefab);
+                if (!selection) {
+                    throw new McpBridgeError('INVALID_REQUEST', `节点 ${nodeId} 的 commonListPrefab 必须是目录中的精确 Prefab URL。`);
+                }
+                current.commonListPrefab = selection.url;
+                if (item.action === undefined) current.action = 'generate';
+                if (item.kind === undefined) current.kind = 'commonList';
+                strategyChanged = true;
+            } else if (item.action === 'generate' && item.kind === undefined
+                && commonListPrefabForUrl(current.commonListPrefab)) {
+                current.kind = 'commonList';
+            }
+            if (current.action === 'generate' && item.kind !== undefined && item.kind !== 'commonList') {
+                delete current.commonListPrefab;
+            }
+            if (current.kind === 'commonList') {
+                const selection = commonListPrefabForUrl(current.commonListPrefab);
+                if (!selection) {
+                    throw new McpBridgeError('INVALID_REQUEST', `节点 ${nodeId} 的 commonList 类型需要同时选择有效 commonListPrefab。`);
+                }
+                if (current.action === 'generate' && item.nineSlice === true) {
+                    throw new McpBridgeError('INVALID_REQUEST', `节点 ${nodeId} 的 CommonList 引用不能启用 nineSlice。`);
+                }
+                if (current.action === 'generate') current.nineSlice = false;
             }
             if (item.name !== undefined) {
                 if (session.rootIds.has(nodeId) && !allowRootRename) {

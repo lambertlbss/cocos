@@ -6,7 +6,8 @@ const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } = require(
 const { join, resolve, relative, isAbsolute } = require('node:path');
 const { tmpdir } = require('node:os');
 const { PNG } = require('pngjs');
-const { buildAssets, makeSpec } = require('../dist/main');
+const { buildAssets, decisionMap, makeSpec, withCommonListReplacements } = require('../dist/main');
+const { COMMON_LIST_PREFABS } = require('../dist/common-list');
 const { compileImportPlan } = require('../dist/figma/import-planner');
 const { parseNode } = require('../dist/figma/parser');
 const { FigmaClient, CancelledError } = require('../dist/figma/client');
@@ -131,6 +132,69 @@ test('prefab references skip their own raster and every nested image, mask, slic
     assert.deepEqual(f.writes, []);
     assert.deepEqual(f.existing, []);
     assert.equal(f.fillRequests(), 0);
+});
+
+test('selecting a public List replaces an existing image module and skips its resource subtree', async (t) => {
+    const f = fixture(t);
+    const list = parseNode({ id: 'list', name: 'img_list', type: 'FRAME',
+        layoutMode: 'VERTICAL', itemSpacing: 0,
+        absoluteBoundingBox: { x: 30, y: 90, width: 410, height: 300 },
+        size: { x: 400, y: 280 },
+        exportSettings: [{ format: 'PNG' }],
+        fills: [{ type: 'IMAGE', imageRef: 'old-module' }],
+        children: [{ id: 'original', type: 'RECTANGLE', name: 'Original image',
+            fills: [{ type: 'IMAGE', imageRef: 'old-child' }] }],
+    });
+    const host = parseNode({ id: 'host', name: 'img_host', type: 'FRAME',
+        exportSettings: [{ format: 'PNG' }] });
+    host.children = [list];
+    const [replacement] = COMMON_LIST_PREFABS;
+    const overrides = [{ id: list.id, kind: 'commonList', action: 'generate', explicit: true,
+        commonListPrefab: replacement.url, nineSlice: true }];
+    const decisions = decisionMap(overrides, []);
+    assert.throws(() => decisionMap([{ ...overrides[0], commonListPrefab: 'db://assets/unlisted.prefab' }], []),
+        /请选择有效的公共 List/);
+    const result = await f.run([host], decisions);
+    assert.equal(result.assets.size, 0);
+    assert.equal(f.exports.length + f.downloads.length + f.writes.length + f.fillRequests(), 0);
+    assert.equal(decisions.get(host.id).action, 'generate');
+
+    const document = session([host]);
+    const projected = withCommonListReplacements(document, decisions);
+    const prefab = { uuid: 'existing-prefab', ...replacement };
+    const plans = compileImportPlan(projected.roots, decisions);
+    const spec = makeSpec(projected.roots[0], undefined, decisions, plans, projected.nodeById,
+        result.assets, new Map(), true, 0, new Map([[list.id, prefab]]));
+    assert.equal(spec.children.length, 1);
+    assert.equal(spec.children[0].prefab, prefab);
+    assert.equal(spec.children[0].prefabFitToFrame, true);
+    assert.deepEqual(spec.children[0].commonListSpacing, { primary: 0, x: undefined, y: 0 });
+    assert.deepEqual(spec.children[0].intrinsicSize, { width: 400, height: 280 });
+    assert.deepEqual(spec.children[0].children, []);
+    assert.equal(list.children.length, 1);
+    assert.equal(list.prefabName, undefined);
+});
+
+test('PNG 整层 exports the original node even when it has a remembered public List choice', async (t) => {
+    const f = fixture(t);
+    const node = parseNode({ id: 'list-as-png', name: 'List snapshot', type: 'COMPONENT',
+        description: 'prefab=OriginalComponent',
+        absoluteBoundingBox: { x: 0, y: 0, width: 20, height: 10 },
+        children: [{ id: 'original', type: 'RECTANGLE', name: 'Original image' }],
+    });
+    const selectedUrl = COMMON_LIST_PREFABS[0].url;
+    const decisions = decisionMap([{ id: node.id, action: 'render', kind: 'button', explicit: true,
+        commonListPrefab: selectedUrl, nineSlice: false }], []);
+    const source = session([node]);
+    const projected = withCommonListReplacements(source, decisions);
+    assert.equal(projected.roots[0].prefabName, undefined);
+    assert.equal(node.prefabName, 'OriginalComponent');
+    f.exportBytes.set(node.id, bitmap(100));
+    const result = await f.run([node], decisions);
+    assert.deepEqual(f.exports.map((entry) => entry.ids), [[node.id]]);
+    assert.ok(result.assets.get(node.id));
+    assert.equal(decisions.get(node.id).action, 'render');
+    assert.equal(decisions.get(node.id).kind, 'button');
 });
 
 test('a local same-name ancestor image cannot absorb a prefab reference', async (t) => {

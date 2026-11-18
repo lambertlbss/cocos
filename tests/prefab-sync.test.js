@@ -37,6 +37,130 @@ test('accepts the sparse native nested instance saved and reopened by Creator 3.
     info.asset.__uuid__ = 'another-prefab';
     assert.equal(prefabJsonContainsSyncRecord(JSON.stringify(entries), record), false);
 });
+
+function directInstanceFixture() {
+    const entries = JSON.parse(readFileSync(join(__dirname,
+        'fixtures/prefab-reference/creator-3.8.7/host.prefab'), 'utf8'));
+    const info = entries.find(item => item.__type__ === 'cc.PrefabInfo' && item.instance);
+    const instance = entries[info.instance.__id__];
+    const node = entries[info.root.__id__];
+    const root = entries[entries[0].data.__id__];
+    const previous = createPrefabSyncRecord(figmaFrameSourceHash(FILE_KEY, '1:1'), '1:1',
+        'host-root-file-id', 'host-ui-file-id');
+    const capture = {
+        nodeFileIds: { '1:1': previous.rootFileId, '1:2': instance.fileId },
+        managedNodeFileIds: [previous.rootFileId, instance.fileId],
+        managedComponentFileIds: ['host-ui-file-id'], managedHelperFileIds: [],
+        prefabInstances: { [instance.fileId]: { assetUuid: info.asset.__uuid__,
+            instanceFileId: instance.fileId, direct: true } },
+    };
+    const record = recordPrefabSyncCapture(previous, capture);
+    return { entries, info, instance, node, root, record, previous, capture };
+}
+
+test('direct references audit the real sparse instance without claiming its template fileId', () => {
+    const { entries, info, instance, node, root, record } = directInstanceFixture();
+    const sourceFileId = info.fileId;
+    const nameOverride = instance.propertyOverrides.map(ref => entries[ref.__id__])
+        .find(override => override.propertyPath.join('.') === '_name');
+    nameOverride.value = 'list_rewards';
+    assert.equal(node._name, undefined, 'the Figma name is a native property override on sparse roots');
+    assert.equal(root._children.length, 1, 'the native instance is directly under the imported parent');
+    assert.equal(prefabJsonContainsSyncRecord(JSON.stringify(entries), record), true);
+    assert.equal(info.fileId, sourceFileId);
+    assert.equal(record.managedNodeFileIds.includes(sourceFileId), false);
+    assert.equal(record.nodeFileIds[figmaNodeIdentityKey(record.sourceHash, '1:2')], instance.fileId);
+    assert.deepEqual(readPrefabSyncRecord(mergePrefabSyncRecord({}, record)), record);
+});
+
+test('direct ownership requires its instance identity in the managed and mapped node sets', () => {
+    const { previous, capture, instance } = directInstanceFixture();
+    for (const change of [
+        value => { value.managedNodeFileIds = [previous.rootFileId]; },
+        value => { delete value.nodeFileIds['1:2']; },
+        value => { value.prefabInstances['another-node-file-id'] = value.prefabInstances[instance.fileId];
+            delete value.prefabInstances[instance.fileId]; },
+        value => { value.prefabInstances[instance.fileId].direct = false; },
+    ]) {
+        const invalid = JSON.parse(JSON.stringify(capture));
+        change(invalid);
+        assert.throws(() => recordPrefabSyncCapture(previous, invalid), /实例|fileId|受管/);
+    }
+});
+
+test('direct saved audit rejects corrupted links, identities, parentage and unreachable instances', () => {
+    const corruptions = [
+        ({ info }) => { info.asset.__uuid__ = 'different-native-prefab'; },
+        ({ instance }) => { instance.fileId = 'different-instance-file-id'; },
+        ({ info, entries }) => { info.root = { ...entries[0].data }; },
+        ({ info }) => { delete info.instance; },
+        ({ instance }) => { instance.__type__ = 'different-instance-type'; },
+        ({ node }) => { node._parent = null; },
+        ({ node }) => { node._prefab = { __id__: -1 }; },
+        ({ root }) => { root._children = []; },
+    ];
+    for (const corrupt of corruptions) {
+        const fixture = directInstanceFixture();
+        corrupt(fixture);
+        assert.equal(prefabJsonContainsSyncRecord(JSON.stringify(fixture.entries), fixture.record), false);
+    }
+});
+
+test('direct saved audit never crosses another linked Prefab to claim an internal instance', () => {
+    const { entries, root, node, record, info } = directInstanceFixture();
+    const outerIndex = entries.length;
+    const originalNodeRef = { ...info.root };
+    entries.push(
+        { __type__: 'cc.Node', _parent: { ...entries[0].data },
+            _children: [originalNodeRef], _prefab: { __id__: outerIndex + 1 } },
+        { __type__: 'cc.PrefabInfo', root: { __id__: outerIndex },
+            asset: { __uuid__: 'outer-native-prefab' }, fileId: 'outer-source-root-id',
+            instance: { __id__: outerIndex + 2 } },
+        { __type__: 'cc.PrefabInstance', fileId: 'outer-instance-file-id' },
+    );
+    root._children = [{ __id__: outerIndex }];
+    node._parent = { __id__: outerIndex };
+    assert.equal(prefabJsonContainsSyncRecord(JSON.stringify(entries), record), false);
+});
+
+test('direct instances may share template identities but must have distinct host instance identities', () => {
+    const { entries, info, instance, root, record, previous, capture } = directInstanceFixture();
+    const secondIndex = entries.length;
+    const secondInstanceId = 'second-direct-instance-file';
+    entries.push(
+        { __type__: 'cc.Node', _parent: { ...entries[0].data }, _prefab: { __id__: secondIndex + 1 } },
+        { ...info, root: { __id__: secondIndex }, instance: { __id__: secondIndex + 2 } },
+        { ...instance, fileId: secondInstanceId },
+    );
+    root._children.push({ __id__: secondIndex });
+    const expanded = recordPrefabSyncCapture(previous, {
+        ...capture,
+        nodeFileIds: { ...capture.nodeFileIds, '1:3': secondInstanceId },
+        managedNodeFileIds: [...capture.managedNodeFileIds, secondInstanceId],
+        prefabInstances: { ...capture.prefabInstances, [secondInstanceId]: {
+            assetUuid: info.asset.__uuid__, instanceFileId: secondInstanceId, direct: true,
+        } },
+    });
+    assert.equal(prefabJsonContainsSyncRecord(JSON.stringify(entries), expanded), true);
+    entries[secondIndex + 2].fileId = instance.fileId;
+    assert.equal(prefabJsonContainsSyncRecord(JSON.stringify(entries), record), false);
+});
+
+test('direct audit cannot replace the saved host root or satisfy identity checks with source components', () => {
+    const first = directInstanceFixture();
+    first.entries[0].data = { ...first.info.root };
+    assert.equal(prefabJsonContainsSyncRecord(JSON.stringify(first.entries), first.record), false);
+    const second = directInstanceFixture();
+    second.record.managedComponentFileIds.push('template-ui-file-id');
+    assert.equal(prefabJsonContainsSyncRecord(JSON.stringify(second.entries), second.record), false);
+    const third = directInstanceFixture();
+    third.instance.fileId = third.previous.rootFileId;
+    third.record.prefabInstances = { [third.previous.rootFileId]: {
+        assetUuid: third.info.asset.__uuid__, instanceFileId: third.previous.rootFileId, direct: true,
+    } };
+    third.record.nodeFileIds[figmaNodeIdentityKey(third.record.sourceHash, '1:2')] = third.previous.rootFileId;
+    assert.equal(prefabJsonContainsSyncRecord(JSON.stringify(third.entries), third.record), false);
+});
 const ROOT_NODE_ID = '410:4756';
 const CHILD_NODE_ID = '410:4757';
 const ROOT_FILE_ID = 'root-file-id';

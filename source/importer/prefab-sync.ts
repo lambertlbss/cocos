@@ -63,11 +63,12 @@ function sortedNodeMap(entries: Iterable<[string, string]>): Record<string, stri
     return Object.fromEntries([...entries].sort(([a], [b]) => a.localeCompare(b)));
 }
 
-function cleanPrefabInstances(value: unknown, managedNodes: string[]): Record<string, PrefabInstanceAttachment> | undefined {
+function cleanPrefabInstances(value: unknown, managedNodes: string[], mappedNodes: Iterable<string>): Record<string, PrefabInstanceAttachment> | undefined {
     if (value === undefined) return undefined;
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Prefab 实例所有权记录无效。');
     const entries: Array<[string, PrefabInstanceAttachment]> = [];
     const instanceIds = new Set<string>();
+    const mapped = new Set(mappedNodes);
     for (const [carrier, raw] of Object.entries(value)) {
         cleanFileId(carrier, 'Prefab carrier fileId');
         if (!managedNodes.includes(carrier) || !raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -78,9 +79,16 @@ function cleanPrefabInstances(value: unknown, managedNodes: string[]): Record<st
             throw new Error('Prefab 实例资源 UUID 无效。');
         }
         const instanceFileId = cleanFileId(item.instanceFileId, 'Prefab instance fileId');
+        if (item.direct !== undefined && item.direct !== true) {
+            throw new Error('Prefab 直接实例标记无效。');
+        }
+        if (item.direct === true && (carrier !== instanceFileId || !mapped.has(carrier))) {
+            throw new Error('Prefab 直接实例必须使用 instance fileId 作为受管节点身份。');
+        }
         if (instanceIds.has(instanceFileId)) throw new Error('Prefab 实例 fileId 重复。');
         instanceIds.add(instanceFileId);
-        entries.push([carrier, { assetUuid: normalizeCocosUuid(item.assetUuid), instanceFileId }]);
+        entries.push([carrier, { assetUuid: normalizeCocosUuid(item.assetUuid), instanceFileId,
+            ...(item.direct === true ? { direct: true as const } : {}) }]);
     }
     return entries.length ? Object.fromEntries(entries.sort(([a], [b]) => a.localeCompare(b))) : undefined;
 }
@@ -175,7 +183,7 @@ export function recordPrefabSyncCapture(
         throw new Error('Prefab 同步结果缺少原根节点 fileId，已拒绝提交来源记录。');
     }
     const managedNodeFileIds = sortedUniqueFileIds(capture.managedNodeFileIds, 'managedNodeFileIds');
-    const prefabInstances = cleanPrefabInstances(capture.prefabInstances, managedNodeFileIds);
+    const prefabInstances = cleanPrefabInstances(capture.prefabInstances, managedNodeFileIds, Object.values(nodeFileIds));
     return {
         schema: PREFAB_SYNC_SCHEMA,
         kind: PREFAB_SYNC_KIND,
@@ -230,7 +238,7 @@ export function readPrefabSyncRecord(meta: unknown): PrefabSyncRecord | null {
     if (!managedNodeFileIds.includes(rootFileId)) {
         throw new Error('Prefab 来源记录未声明根节点所有权。');
     }
-    const prefabInstances = cleanPrefabInstances(value.prefabInstances, managedNodeFileIds);
+    const prefabInstances = cleanPrefabInstances(value.prefabInstances, managedNodeFileIds, nodeEntries.map(([, fileId]) => fileId));
     return {
         schema: PREFAB_SYNC_SCHEMA,
         kind: PREFAB_SYNC_KIND,
@@ -345,6 +353,40 @@ export function prefabJsonContainsSyncRecord(
         }
         target.add(fileId);
     }
+    // A native instance keeps its template PrefabInfo.fileId. Its host-owned
+    // identity is the instance fileId, scoped to roots reachable in this host.
+    // Never traverse another native instance to claim its internal source IDs.
+    const nativeRoots: Array<{ node: Record<string, any>; parent: Record<string, any> }> = [];
+    const visited = new Set<Record<string, any>>();
+    const visitHost = (node: Record<string, any> | undefined): void => {
+        if (!node || node.__type__ !== 'cc.Node' || visited.has(node)) return;
+        visited.add(node);
+        for (const ref of Array.isArray(node._children) ? node._children : []) {
+            const child = resolve(ref);
+            if (!child || child.__type__ !== 'cc.Node') continue;
+            if (foreignInfos.has(resolve(child._prefab)!)) nativeRoots.push({ node: child, parent: node });
+            else visitHost(child);
+        }
+    };
+    const hostRoot = Number.isInteger(rootIndex) ? entries[rootIndex] : undefined;
+    if (hostRoot && !foreignInfos.has(resolve(hostRoot._prefab)!)) visitHost(hostRoot);
+    for (const [nodeId, attachment] of Object.entries(record.prefabInstances ?? {})) {
+        if (attachment.direct !== true) continue;
+        if (nodeId !== attachment.instanceFileId || !record.managedNodeFileIds.includes(nodeId)
+            || !Object.values(record.nodeFileIds).includes(nodeId)) return false;
+        const matches = nativeRoots.filter(({ node }) =>
+            resolve(resolve(node._prefab)?.instance)?.fileId === attachment.instanceFileId);
+        if (matches.length !== 1) return false;
+        const { node, parent } = matches[0];
+        const info = resolve(node._prefab);
+        const instance = resolve(info?.instance);
+        if (info?.__type__ !== 'cc.PrefabInfo' || resolve(info.root) !== node
+            || resolve(node._parent) !== parent
+            || normalizeCocosUuid(String(info.asset?.__uuid__ ?? '')) !== normalizeCocosUuid(attachment.assetUuid)
+            || instance?.__type__ !== 'cc.PrefabInstance'
+            || nodeFileIds.has(attachment.instanceFileId)) return false;
+        nodeFileIds.add(attachment.instanceFileId);
+    }
     const expectedNodes = new Set([
         record.rootFileId,
         ...Object.values(record.nodeFileIds),
@@ -354,6 +396,7 @@ export function prefabJsonContainsSyncRecord(
     if (![...expectedNodes].every((fileId) => nodeFileIds.has(fileId))
         || !record.managedComponentFileIds.every((fileId) => componentFileIds.has(fileId))) return false;
     for (const [carrierId, attachment] of Object.entries(record.prefabInstances ?? {})) {
+        if (attachment.direct === true) continue;
         const carriers = entries.filter((node) => node?.__type__ === 'cc.Node'
             && !foreignInfos.has(resolve(node._prefab)!) && resolve(node._prefab)?.fileId === carrierId);
         if (carriers.length !== 1 || !Array.isArray(carriers[0]._children)) return false;

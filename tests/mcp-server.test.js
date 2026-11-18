@@ -11,6 +11,7 @@ const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio
 const bundlePath = join(__dirname, '..', 'mcp-dist', 'server.js');
 const { McpBridgeClient, sendBridgeRequest } = require(bundlePath);
 const { McpBridgeServer } = require('../dist/mcp-bridge/server');
+const { COMMON_LIST_PREFABS } = require('../dist/common-list');
 
 test('bundled stdio server initializes, lists the allowlisted tools, and returns actionable offline errors', {
     timeout: 15_000,
@@ -48,6 +49,14 @@ test('bundled stdio server initializes, lists the allowlisted tools, and returns
         }
         const statusSchema = listed.tools.find((tool) => tool.name === 'figma_importer_get_status').outputSchema;
         assert.equal(statusSchema.properties.settings.properties.importHiddenLayers.default, true);
+        const updateSchema = listed.tools.find((tool) => tool.name === 'figma_importer_update_nodes').inputSchema;
+        const updateItem = updateSchema.properties.updates.items.properties;
+        assert.ok(updateItem.kind.enum.includes('commonList'));
+        assert.deepEqual(updateItem.commonListPrefab.enum, COMMON_LIST_PREFABS.map(prefab => prefab.url));
+        const listSchema = listed.tools.find((tool) => tool.name === 'figma_importer_list_nodes').outputSchema;
+        assert.ok(listSchema.properties.nodes.items.properties.kind.enum.includes('commonList'));
+        assert.deepEqual(listSchema.properties.nodes.items.properties.commonListPrefab.enum,
+            COMMON_LIST_PREFABS.map(prefab => prefab.url));
         for (const tool of listed.tools) {
             assert.equal(
                 tool.annotations?.openWorldHint,

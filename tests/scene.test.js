@@ -658,6 +658,168 @@ test('explicit prefab names with the Popup prefix resize their roots on creation
     assert.equal(manual.getComponent(UITransform).width, 155);
 });
 
+test('catalog replacements directly occupy the Figma slot and retain their name, dimensions and native link when reopened', async () => {
+    const f = nestedPrefabFixture();
+    const source = f.sourceFor('catalog-source');
+    Object.freeze(source.scale); Object.freeze(source.ui);
+    const selected = (frame, intrinsicSize) => prefabSpec('catalog-slot', 'catalog-source', {
+        prefab: { name: 'ReusableControl', uuid: 'catalog-source', url: 'db://assets/public/ReusableControl.prefab' },
+        prefabFitToFrame: true, prefabScale: undefined, frame, intrinsicSize,
+        children: [makeSpec({ figmaId: 'replaced-design-child' })],
+    });
+    const first = await f.import([selected({ x: 10, y: 15, width: 200, height: 100 },
+        { width: 80.1234, height: 90.4567 })], 1.25);
+    const instance = f.root.children[0];
+    assert.equal(instance.name, 'Prefab slot');
+    assert.equal(instance.parent, f.root);
+    assert.deepEqual(instance.children.map(child => child.name), ['Authored child']);
+    assert.equal(first.nodeMap['catalog-slot'], instance.uuid);
+    const instanceId = instance._prefab.instance.fileId;
+    assert.equal(first.prefabSync.nodeFileIds['catalog-slot'], instanceId);
+    assert.deepEqual(first.prefabSync.prefabInstances[instanceId], {
+        assetUuid: 'catalog-source', instanceFileId: instanceId, direct: true,
+    });
+    assert.equal(first.prefabSync.managedNodeFileIds.includes('sourceRootFileId'), false);
+    assert.equal(first.prefabSync.managedComponentFileIds.includes('sourceTransformFileId'), false);
+    assert.deepEqual(instance.getComponent(UITransform).contentSize, { width: 100.15, height: 113.07 });
+    assert.deepEqual(instance.scale, { x: 1.5, y: 0.75, z: 1 });
+    assert.deepEqual(instance.getComponent(UITransform).anchorPoint, { x: 0.2, y: 0.8 });
+    assert.equal(instance.getComponent(f.AuthoredScript).value, 'authored');
+    assert.equal(first.nodeMap['replaced-design-child'], undefined);
+    assert.equal(first.warnings, undefined);
+    instance.getComponent(f.AuthoredScript).value = 'instance override';
+    instance.uuid = 'reopened-direct-catalog';
+    const repeated = await f.import([selected({ x: 8, y: 9, width: 333.337, height: 222.222 })], 0.5);
+    assert.equal(f.root.children[0], instance);
+    assert.equal(repeated.nodeMap['catalog-slot'], instance.uuid);
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(instance.getComponent(UITransform).contentSize, { width: 166.67, height: 111.11 });
+    assert.equal(instance.getComponent(f.AuthoredScript).value, 'instance override');
+    assert.deepEqual(repeated.prefabSync.prefabInstances, first.prefabSync.prefabInstances);
+    assert.equal(repeated.warnings, undefined);
+    assert.deepEqual(f.sourceLoads, [], 'dimension fitting does not request or apply a Figma mother Scale');
+    assert.deepEqual(source.ui, { width: 72, height: 48 });
+    assert.deepEqual(source.scale, { x: 1.5, y: 0.75, z: 1 });
+});
+
+test('catalog imports replace the previous wrapper, switch the linked asset, and restore editable Figma children', async () => {
+    const f = nestedPrefabFixture();
+    const before = prefabSpec('catalog-slot', 'catalog-source');
+    await f.import([before]);
+    const wrapper = f.root.children[0];
+    const oldInstance = wrapper.children[0];
+    const selected = (uuid) => prefabSpec('catalog-slot', uuid, { prefabFitToFrame: true, name: 'My list' });
+    await f.import([selected('catalog-source')]);
+    assert.equal(f.root.children.length, 1);
+    assert.equal(wrapper.parent, null);
+    assert.equal(oldInstance.parent, null);
+    const firstInstance = f.root.children[0];
+    assert.equal(firstInstance.name, 'My list');
+    await f.import([selected('alternate-catalog')]);
+    assert.equal(f.root.children.length, 1);
+    assert.equal(firstInstance.parent, null);
+    const activeInstance = f.root.children[0];
+    assert.equal(activeInstance._prefab.asset.uuid, 'alternate-catalog');
+    assert.equal(activeInstance.name, 'My list');
+    const result = await f.import([makeSpec({ figmaId: 'catalog-slot', name: 'My list',
+        children: [makeSpec({ figmaId: 'editable-child', name: 'Text and images' })] })]);
+    assert.equal(f.root.children.length, 1);
+    assert.equal(activeInstance.parent, null);
+    assert.equal(f.root.children[0].name, 'My list');
+    assert.equal(f.root.children[0].children[0].name, 'Text and images');
+    assert.equal(result.prefabSync.prefabInstances, undefined);
+});
+
+test('direct catalog instances with shared template fileIds have independent identities and are removed as a unit', async () => {
+    const f = nestedPrefabFixture();
+    const selected = (id) => prefabSpec(id, 'catalog-source', { prefabFitToFrame: true, name: id });
+    const first = await f.import([selected('First list'), selected('Second list')]);
+    const [one, two] = f.root.children;
+    assert.equal(one._prefab.fileId, two._prefab.fileId);
+    assert.notEqual(first.prefabSync.nodeFileIds['First list'], first.prefabSync.nodeFileIds['Second list']);
+    const inner = one.children[0];
+    await f.import([selected('Second list')]);
+    assert.deepEqual(f.root.children, [two]);
+    assert.ok(!inner.parent || inner.parent === one, 'the removed instance does not leave its template children in the host');
+    assert.equal(f.calls.length, 2);
+});
+
+test('a scene-only catalog root is linked directly and its template components stay protected in the import review', async () => {
+    const f = nestedPrefabFixture();
+    const originalLoad = Module._load;
+    const originalCce = global.cce;
+    global.cce = { SceneFacadeManager: { createNode: f.environment.createPrefabNode } };
+    Module._load = function load(request, parent, isMain) {
+        return request === 'cc' ? f.environment.cc : originalLoad.call(this, request, parent, isMain);
+    };
+    try {
+        const spec = prefabSpec('catalog-root', 'catalog-source', { prefabFitToFrame: true, isRoot: true });
+        const result = await methods.importDocument({
+            packageName: 'figma-importer-cocos', fileKey: 'file-key', rootName: 'Prefab',
+            rootFrame: spec.frame, scale: 1, updateExisting: false, existingMap: {}, roots: [spec],
+            reviewId: 'direct-catalog-review',
+        });
+        const [instance] = f.root.children;
+        assert.equal(f.root.children.length, 1);
+        assert.equal(instance.name, 'Prefab slot');
+        assert.equal(result.rootUuid, instance.uuid);
+        assert.equal(result.nodeMap[spec.figmaId], instance.uuid);
+        assert.equal(result.reviewAfter.nodes[0].prefab.assetUuid, 'catalog-source');
+        assert.ok(result.reviewAfter.nodes.flatMap(node => node.components).every(component => !component.managed));
+    } finally {
+        Module._load = originalLoad;
+        global.cce = originalCce;
+    }
+});
+
+test('public Adapter applies the literal Figma spacing and restores the template value on reuse', async () => {
+    const f = nestedPrefabFixture();
+    const { COMMON_LIST_PREFABS } = require('../dist/common-list');
+    const selected = COMMON_LIST_PREFABS.find(({ name }) => name === 'CommonListAdapter');
+    const defaults = { scrollManager: { orientation: 0 }, viewManager: { spacing: 6 }, layoutManager: { spacing: 6 } };
+    const source = f.sourceFor('adapter-prefab');
+    const getSourceComponent = source.getComponent;
+    source.getComponent = (type) => type === selected.name ? defaults : getSourceComponent.call(source, type);
+    const create = f.environment.createPrefabNode;
+    const live = structuredClone(defaults);
+    for (const manager of [live.viewManager, live.layoutManager]) {
+        manager._spacing = manager.spacing;
+        Object.defineProperty(manager, 'spacing', {
+            get() { return this._spacing; },
+            set(value) { this._spacing = value; },
+        });
+    }
+    f.environment.cc.Prefab = { _utils: { PropertyOverrideInfo: class {}, TargetInfo: class {} } };
+    f.environment.createPrefabNode = async (options) => {
+        const uuid = await create(options);
+        const instance = f.root.children.find((node) => node.uuid === uuid);
+        instance._prefab.instance.propertyOverrides = [];
+        live.node = instance;
+        live.__prefab = { fileId: 'adapter-component' };
+        const getComponent = instance.getComponent;
+        instance.getComponent = (type) => type === selected.name ? live : getComponent.call(instance, type);
+        return uuid;
+    };
+    const slot = (spacing) => prefabSpec('list-slot', 'adapter-prefab', {
+        prefab: { ...selected, uuid: 'adapter-prefab' }, prefabFitToFrame: true, commonListSpacing: spacing,
+    });
+    await f.import([slot({ primary: 18, y: 18 })], 2);
+    assert.equal(live.viewManager.spacing, 18);
+    assert.equal(live.layoutManager.spacing, 6);
+    assert.deepEqual(f.sourceLoads, []);
+    const instance = f.root.children[0];
+    const [override] = instance._prefab.instance.propertyOverrides;
+    assert.deepEqual(override.targetInfo.localID, ['adapter-component']);
+    assert.deepEqual(override.propertyPath, ['viewManager', '_spacing']);
+    assert.equal(override.value, 18);
+    await f.import([slot(undefined)], 2);
+    assert.equal(f.root.children[0], instance);
+    assert.equal(live.viewManager.spacing, 6);
+    assert.equal(defaults.viewManager.spacing, 6);
+    assert.deepEqual(instance._prefab.instance.propertyOverrides, []);
+    assert.deepEqual(f.sourceLoads, ['adapter-prefab']);
+});
+
 function makeSpec(overrides = {}) {
     return {
         figmaId: overrides.figmaId ?? '15:193',
@@ -690,6 +852,8 @@ function makeSpec(overrides = {}) {
         children: overrides.children ?? [],
         sprite: overrides.sprite,
         prefab: overrides.prefab,
+        prefabFitToFrame: overrides.prefabFitToFrame,
+        commonListSpacing: overrides.commonListSpacing,
         prefabScale: overrides.prefabScale,
         prefabScaleWarning: overrides.prefabScaleWarning,
         aliasFigmaIds: overrides.aliasFigmaIds,

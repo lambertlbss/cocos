@@ -11,7 +11,35 @@ AI 客户端
 
 没有监听 TCP 端口，也不需要让 Figma Importer 面板保持打开。
 
-Figma 节点上的 `prefab` TEXT 组件参数会自动参与现有导入流程，无需新增 MCP 参数。值按项目内唯一 Prefab 名称匹配，引用后跳过原设计子树。参数值经过空白清理、NFKC 和大小写归一后以 `popup` 开头时（如 `PopupCell`、`PopupWhatever`），实际引用实例根按 Figma 未旋转宽高 × 全局导入倍率调整，优先于普通引用的母组件倍率，不再额外叠加该倍率。判断依据为本次实际引用节点的参数值，不依据 Figma 显示名或脚本继承；无参数节点和源 Prefab 资源不改写。缺失、重名和自身嵌套会在写入前报错，节点仍可显式忽略。
+### CommonList 公共列表引用
+
+`figma_importer_update_nodes` 支持 `commonListPrefab`，其工具 Schema 列出可选的精确资源 URL，与面板使用同一份目录。只传有效 URL 即会原子设置 `kind:"commonList"`、`action:"generate"` 并关闭九宫；例如：
+
+```json
+{
+  "documentSessionId": "FETCH_DOCUMENT_RETURNED_SESSION",
+  "updates": [{
+    "nodeId": "410:5001",
+    "commonListPrefab": "db://assets/bundles/prefabs/common/CommonCustomList.prefab"
+  }]
+}
+```
+
+仅 `action:"generate"` 且 `kind:"commonList"` 时引用项目已有 Prefab，保留内部业务组件，不生成该节点的 Figma 子树。节点查询会返回 `commonListPrefab`，后代仍可查询但标为受抑制；自动合并或折叠的祖先会保留容器以免吞掉列表引用。用户显式设置的祖先整图、更新或忽略边界继续生效。选择变化会使旧分页 cursor 和旧导入操作指纹失效。
+
+明确提供的 `action` 优先：`render` 按原图层 PNG 导入，`transform` 仅更新，`ignore` 忽略，不会被已配置的 List 强制改为生成；以上状态保留选择 URL 以便恢复。PNG 的有效类型为 Sprite 或 Button，查询返回有效类型及记忆中的 `commonListPrefab`。再次只设置 `action:"generate"` 会恢复已记忆的 List 类型；在生成时明确改为其他 `kind` 才清除 List 选择。可一次提交 `action:"render"`、`kind:"button"` 和 `commonListPrefab`，它只记住 List，不立即引用。
+
+仅设置 `kind:"commonList"` 而没有有效选择会报错，整批更新不写入。启用的 List 不支持九宫。只有实际启用的引用才执行资源就绪、自身及循环嵌套预检；暂停状态不要求读取 List 资产。原 Figma 切片的校验规则继续适用。
+
+Figma 组件描述中的 Prefab 标记和旧 `prefab` TEXT 组件参数会自动参与现有导入流程，无需新增 MCP 参数。解析出的值按项目内唯一 Prefab 名称匹配，引用后跳过原设计子树。引用名称经过空白清理、NFKC 和大小写归一后以 `popup` 开头时（如 `PopupCell`、`PopupWhatever`），实际引用实例根按 Figma 未旋转宽高 × 全局导入倍率调整，优先于普通引用的母组件倍率，不再额外叠加该倍率。判断依据为本次实际引用名称，不依据 Figma 显示名或脚本继承；未触发引用的节点及源 Prefab 资源不改写。缺失、重名和自身嵌套会在写入前报错，节点仍可显式忽略。
+
+### 1.0.68：组件描述中的 Prefab 标记
+
+在主组件 Description 中单独写一行 `prefab=CommonItemIcon`，也接受 `prefab:CommonItemIcon`，无需隐藏节点或新的 MCP 输入字段。完整文件和节点响应均从组件精确 ID 对应的元数据读取；INSTANCE 只读取其 `componentId` 对应的 description，COMPONENT 使用自身描述或同 ID 元数据。直接读取 COMPONENT_SET 可使用该组件集的描述，不把组件集描述继承给变体或实例，也不根据名称猜测引用。普通说明行及 FRAME/TEXT 描述不触发引用；多个不同描述值会拒绝解析。
+
+旧有效 TEXT 属性仍优先，显式空值会禁用引用且不回退到描述。迁移时先写描述，再删除不再使用的 `prefab` TEXT 属性，以解除未绑定属性导致的 Figma `Invalid assets`；保留空属性会使描述不起作用。库组件需发布并由使用方文件接收更新，然后重新调用 `figma_importer_fetch_document`；面板中已有批量条目需移除重加。插件不额外请求远端尚未发布的描述，旧文档会话也不会自动更新。
+
+现有 UUID 关联、内部子树边界、普通 Scale 与 Popup 根宽高逻辑保持。该标记只选择已有 Cocos Prefab，不更新其内部业务组件或自动同步 Figma 库主组件内容。更新后完整重启 Creator；本轮完整 `npm test` 693/693，构建与分发检查通过，AJ 工程 66 个运行文件已部署并通过 SHA-256 校验；库发布及业务工程链路尚需现场验收。
 
 ### 1.0.67：Button ZoomScale 1.15 与 Figma 母组件倍率
 
@@ -78,7 +106,7 @@ args = [
 | `figma_importer_list_nodes` | 分页查询节点，并查看 Figma 原名、最终 Cocos 名、有效 action/kind、九宫状态、折叠、抑制和警告 | `documentSessionId`；可选 `rootNodeId`、`search`、过滤项、`depth`、`limit`、`cursor` | `nodes`、`totalCount`、`hasMore`、`nextCursor` | 本地只读 |
 | `figma_importer_get_preview` | 获取一个节点的临时 Figma PNG 预览 URL，供 AI 或用户核对视觉结果 | `documentSessionId`、`nodeId` | `url` | 只读访问 Figma |
 | `figma_importer_update_settings` | 更新本次导入使用的输出目录、倍率、更新策略、刷新、自动保存和字体映射；不会立即导入 | `documentSessionId`、`settings` 部分字段 | 合并后的安全公开设置 | 写 Cocos 项目 Profile，可重复调用 |
-| `figma_importer_update_nodes` | 批量修改节点导入策略，也可同时修改名称 | `documentSessionId`、`updates[]`；每项包含 `nodeId` 及 action/kind/nineSlice/name 中至少一项 | 最终持久化的 `updated` 节点覆盖 | 写 Cocos 项目 Profile，可重复调用 |
+| `figma_importer_update_nodes` | 批量修改节点导入策略，也可同时修改名称或选择 CommonList Prefab | `documentSessionId`、`updates[]`；每项包含 `nodeId` 及 action/kind/nineSlice/name/commonListPrefab 中至少一项 | 最终持久化的 `updated` 节点覆盖 | 写 Cocos 项目 Profile，可重复调用 |
 | `figma_importer_rename_nodes` | 只批量修改导入后的 Cocos 节点名，保留 action、kind、nineSlice 和 explicit；`name:null` 可恢复原名 | `documentSessionId`、`renames[]`、可选 `allowRootRename` | Figma/Cocos 名称、是否重置及风险提示 | 写 Cocos 项目 Profile，可重复调用 |
 | `figma_importer_import` | 按当前设置和节点覆盖创建或更新 Cocos 图片、SpriteFrame、Prefab/Scene 节点 | `documentSessionId`、唯一 `operationId`、`confirm:true`；可选一次性 `settings` | 有限导入摘要：创建/更新数、Prefab URL、警告等 | 修改项目，破坏性工具，必须明确确认 |
 | `figma_importer_cancel_import` | 请求取消由本 MCP 发起且身份完全匹配的活动导入 | `documentSessionId`、`operationId` | 是否接受取消、信号是否发送、未取消原因 | 只影响匹配操作；不会取消面板或其他客户端 |
@@ -88,7 +116,7 @@ args = [
 - `documentSessionId`：只能使用 `figma_importer_fetch_document` 本次返回的值。重新读取、插件重载或切换项目后，旧值及其分页 cursor 会失效。
 - `operationId`：8–128 字符，只允许字母、数字、点、下划线、冒号和连字符。同一次导入的超时复查必须复用原 ID；文档、设置或节点策略变化后发起新导入必须使用新 ID。
 - `action`：`ignore` 忽略节点及受影响子树；`generate` 生成可编辑 Cocos 结构；`render` 作为 PNG 整层；`transform` 保留变换边界但不生成普通视觉组件。
-- `kind`：可选 `auto`、`node`、`sprite`、`label`、`richText`、`button`、`scrollView`、`layout`。
+- `kind`：可选 `auto`、`node`、`sprite`、`label`、`richText`、`button`、`scrollView`、`layout`、`commonList`。`commonList` 需要同时选定目录中的 `commonListPrefab`。
 - `settings`：仅允许 `assetFolder`、`prefabFolder`、`scale`、`updateExisting`、`refreshAssets`、`autoSave` 和 `fontMap`；输出目录必须是项目 `assets` 下的相对子目录。
 - 分页查询：`limit` 为 1–200，默认 50；`hasMore=true` 时把 `nextCursor` 原样传给下一次相同查询，不能同时改变过滤条件。
 

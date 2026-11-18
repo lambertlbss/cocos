@@ -1,4 +1,5 @@
 import type {
+    CommonListSpacing,
     DocumentSession,
     FigmaColor,
     FigmaEffect,
@@ -10,6 +11,7 @@ import type {
 import { analyzeTree } from './analyzer';
 
 type UnknownRecord = Record<string, unknown>;
+type ComponentMetadata = NonNullable<DocumentSession['components']>;
 
 function record(value: unknown): UnknownRecord {
     return value && typeof value === 'object' ? value as UnknownRecord : {};
@@ -162,8 +164,8 @@ function parseTextStyle(value: unknown): FigmaTextStyle {
     };
 }
 
-/** Only this node's typed component parameter is a Prefab directive. */
-function parsePrefabName(input: UnknownRecord): string | undefined {
+/** Explicit TEXT values, including empty values, override description metadata. */
+function parsePrefabName(input: UnknownRecord, components: ComponentMetadata): string | undefined {
     const values = (properties: unknown, field: 'value' | 'defaultValue'): string[] => {
         const names: string[] = [];
         for (const [key, value] of Object.entries(record(properties))) {
@@ -185,10 +187,52 @@ function parsePrefabName(input: UnknownRecord): string | undefined {
     if (unique.length > 1) {
         throw new Error(`节点“${stringValue(input.name, stringValue(input.id))}”包含冲突的 prefab TEXT 组件参数，请保留一个明确值。`);
     }
-    return unique[0] || undefined;
+    if (unique.length) return unique[0] || undefined;
+
+    // Description belongs to the component, not an arbitrary visual layer or
+    // ancestor. Remote instances use the exact metadata in this file response;
+    // reading unpublished source-library descriptions would mix versions.
+    const isDefinition = input.type === 'COMPONENT' || input.type === 'COMPONENT_SET';
+    if (!isDefinition && input.type !== 'INSTANCE') return undefined;
+    const metadataId = stringValue(isDefinition ? input.id : input.componentId);
+    const metadata = metadataId && Object.prototype.hasOwnProperty.call(components, metadataId)
+        ? components[metadataId] : undefined;
+    const description = isDefinition && typeof input.description === 'string'
+        ? input.description : metadata?.description;
+    if (typeof description !== 'string') return undefined;
+    const names = description.split(/\r\n?|\n/).flatMap((line) => {
+        const match = /^prefab\s*[:=]\s*(.*)$/.exec(line.trim());
+        return match ? [match[1].trim()] : [];
+    });
+    const described = [...new Set(names)];
+    if (described.length > 1) {
+        throw new Error(`节点“${stringValue(input.name, stringValue(input.id))}”包含冲突的 prefab 描述标记，请仅保留一个明确值。`);
+    }
+    return described[0] || undefined;
 }
 
-export function parseNode(value: unknown): FigmaNode | null {
+function parseCommonListSpacing(input: Record<string, unknown>): CommonListSpacing | undefined {
+    const fixedGap = (value: unknown): number | undefined =>
+        typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+    const nonnegativeGap = (value: unknown): number | undefined => {
+        const gap = fixedGap(value);
+        return gap !== undefined && gap >= 0 ? gap : undefined;
+    };
+    const mode = input.layoutMode;
+    if (mode === 'GRID') {
+        const x = nonnegativeGap(input.gridColumnGap);
+        const y = nonnegativeGap(input.gridRowGap);
+        return x === undefined && y === undefined ? undefined : { x, y };
+    }
+    if (mode !== 'HORIZONTAL' && mode !== 'VERTICAL') return undefined;
+    const primary = input.primaryAxisAlignItems === 'SPACE_BETWEEN' ? undefined : fixedGap(input.itemSpacing);
+    const cross = input.layoutWrap === 'WRAP' && input.counterAxisAlignContent !== 'SPACE_BETWEEN'
+        ? nonnegativeGap(input.counterAxisSpacing) : undefined;
+    if (primary === undefined && cross === undefined) return undefined;
+    return mode === 'HORIZONTAL' ? { primary, x: primary, y: cross } : { primary, x: cross, y: primary };
+}
+
+export function parseNode(value: unknown, components: ComponentMetadata = {}): FigmaNode | null {
     const input = record(value);
     const id = stringValue(input.id);
     if (!id) {
@@ -208,7 +252,7 @@ export function parseNode(value: unknown): FigmaNode | null {
         type: stringValue(input.type, 'FRAME'),
         visible: booleanValue(input.visible, true),
         children: arrayValue(input.children)
-            .map(parseNode)
+            .map((child) => parseNode(child, components))
             .filter((child): child is FigmaNode => child !== null),
         absoluteBoundingBox: parseRect(input.absoluteBoundingBox),
         absoluteRenderBounds: parseRect(input.absoluteRenderBounds),
@@ -221,7 +265,7 @@ export function parseNode(value: unknown): FigmaNode | null {
         isMask: booleanValue(input.isMask, false),
         maskType: stringValue(input.maskType) || undefined,
         componentId: stringValue(input.componentId) || undefined,
-        prefabName: parsePrefabName(input),
+        prefabName: parsePrefabName(input, components),
         cornerRadius: typeof input.cornerRadius === 'number' ? numberValue(input.cornerRadius) : undefined,
         rectangleCornerRadii: cornerRadii.length === 4 ? cornerRadii : undefined,
         arcData: Object.keys(arcData).length ? {
@@ -238,6 +282,7 @@ export function parseNode(value: unknown): FigmaNode | null {
         characters: typeof input.characters === 'string' ? input.characters : undefined,
         style: input.style ? parseTextStyle(input.style) : undefined,
         layoutMode: stringValue(input.layoutMode) || undefined,
+        commonListSpacing: parseCommonListSpacing(input),
         layoutWrap: stringValue(input.layoutWrap) || undefined,
         layoutPositioning: stringValue(input.layoutPositioning) || undefined,
         primaryAxisAlignItems: stringValue(input.primaryAxisAlignItems) || undefined,
@@ -281,32 +326,37 @@ export function parseDocument(
     let roots: FigmaNode[] = [];
     let fileName = stringValue(payload.name, 'Figma Document');
     const components: NonNullable<DocumentSession['components']> = {};
-    const addComponents = (value: unknown): void => {
+    const componentSets: ComponentMetadata = {};
+    const addComponents = (value: unknown, target: ComponentMetadata = components): void => {
         for (const [id, raw] of Object.entries(record(value))) {
             if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
             const metadata = record(raw);
             const entry: NonNullable<DocumentSession['components']>[string] = {};
             if (typeof metadata.key === 'string' && metadata.key.trim()) entry.key = metadata.key.trim();
             if (typeof metadata.remote === 'boolean') entry.remote = metadata.remote;
-            Object.defineProperty(components, id, { enumerable: true, configurable: true,
-                writable: true, value: { ...components[id], ...entry } });
+            if (typeof metadata.description === 'string') entry.description = metadata.description;
+            Object.defineProperty(target, id, { enumerable: true, configurable: true,
+                writable: true, value: { ...target[id], ...entry } });
         }
     };
     addComponents(payload.components);
+    addComponents(payload.componentSets, componentSets);
 
     const nodes = record(payload.nodes);
     if (requestedNodeId && Object.keys(nodes).length) {
         const entry = record(nodes[requestedNodeId] ?? Object.values(nodes)[0]);
         addComponents(entry.components);
-        const documentNode = parseNode(entry.document);
+        addComponents(entry.componentSets, componentSets);
+        const documentNode = parseNode(entry.document, { ...componentSets, ...components });
         if (documentNode) {
             roots = [documentNode];
         }
         fileName = stringValue(entry.name, fileName);
     } else {
         const document = record(payload.document);
+        const metadata = { ...componentSets, ...components };
         roots = arrayValue(document.children)
-            .map(parseNode)
+            .map((root) => parseNode(root, metadata))
             .filter((node): node is FigmaNode => node !== null);
     }
 

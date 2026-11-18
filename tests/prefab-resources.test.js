@@ -111,6 +111,61 @@ test('two Figma nodes sharing one prefab use the same verified identity and one 
     assert.equal(f.queries.length, 1);
 });
 
+test('catalog paths resolve exact assets with duplicate names and keep separate cached identities', async (t) => {
+    const f = await fixture(t);
+    const first = await f.add('a/CommonButton.prefab', UUID_A);
+    const second = await f.add('b/CommonButton.prefab', UUID_B);
+    const selected = (id, url) => ({ ...reference(id, 'CommonButton'), prefabPath: url });
+    const result = await resolvePrefabReferences([
+        selected('first', first.url), selected('second', second.url), selected('again', first.url),
+    ], f.options);
+    assert.deepEqual(result.get('first'), { name: 'CommonButton', uuid: UUID_A, url: first.url });
+    assert.deepEqual(result.get('second'), { name: 'CommonButton', uuid: UUID_B, url: second.url });
+    assert.equal(result.get('again'), result.get('first'));
+    assert.deepEqual(f.queries, [first.url, second.url]);
+    await assert.rejects(resolvePrefabReferences([reference('by-name', 'CommonButton')], f.options), /多个同名资源/);
+});
+
+test('catalog paths own their subtree and never fall back to a same-named asset for invalid or missing paths', async (t) => {
+    const selected = { ...reference('selected', undefined, [reference('nested', 'Nested')]),
+        prefabPath: 'db://assets/ui/Selected.prefab' };
+    assert.deepEqual(collectPrefabReferences([selected], () => ({ action: 'generate' })), [selected]);
+    const f = await fixture(t);
+    await f.add('CommonButton.prefab', UUID_A);
+    const exact = (prefabPath) => ({ ...reference('selected', 'CommonButton'), prefabPath });
+    for (const path of ['', 'db://internal/CommonButton.prefab', 'db://assets/../CommonButton.prefab',
+        'db://assets/ui/./CommonButton.prefab', 'db://assets//CommonButton.prefab',
+        'db://assets/ui\\CommonButton.prefab', 'db://assets/CommonButton.png']) {
+        await assert.rejects(resolvePrefabReferences([exact(path)], f.options), /资源路径无效/);
+    }
+    for (const path of ['db://assets/missing/CommonButton.prefab', 'db://assets/commonbutton.prefab']) {
+        await assert.rejects(resolvePrefabReferences([exact(path)], f.options), /不存在.*重新选择/);
+    }
+    assert.equal(f.queries.length, 0);
+});
+
+test('an exact catalog path retains AssetDB identity checks and cannot select a forbidden output or nested cycle', async (t) => {
+    const f = await fixture(t);
+    const source = await f.add('source/Icon.prefab', UUID_A);
+    const output = await f.add('output/Icon.prefab', UUID_B);
+    const selected = (url) => ({ ...reference('selected', 'Icon'), prefabPath: url });
+    await assert.rejects(resolvePrefabReferences([selected(output.url)], {
+        ...f.options, forbiddenUrls: [output.url],
+    }), /本次输出目标/);
+    await assert.rejects(resolvePrefabReferences([selected(output.url)], {
+        ...f.options, forbiddenUuids: [UUID_B],
+    }), /本次输出目标/);
+    assert.equal(f.queries.length, 0, 'an excluded exact selection never falls back to the source');
+    const ready = f.infos.get(source.url);
+    f.infos.set(source.url, { ...ready, uuid: UUID_C });
+    await assert.rejects(resolvePrefabReferences([selected(source.url)], f.options), /身份不一致/);
+    f.infos.set(source.url, ready);
+    await writeFile(source.path, JSON.stringify(prefabContents(UUID_A, [UUID_B])));
+    await assert.rejects(resolvePrefabReferences([selected(source.url)], {
+        ...f.options, forbiddenUrls: [output.url],
+    }), /间接引用了本次输出目标/);
+});
+
 test('compressed and full UUID identities match, while mismatched Meta and AssetDB identities fail', async (t) => {
     const f = await fixture(t);
     const candidate = await f.add('CommonButton.prefab', COMPRESSED_A);

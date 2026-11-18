@@ -163,6 +163,103 @@ test('workflow gates future steps and importing until a design is read and setti
     assert.equal(ui.calls('import-selection').length, 0);
 });
 
+test('common List choices require a catalog selection, suppress children and retain the choice when switching types', async (t) => {
+    const catalog = require('../dist/common-list').COMMON_LIST_PREFABS;
+    const ui = await panelFixture(t, { handlers: { 'import-selection': () => ({ created: 1, updated: 0 }) } });
+    const kind = ui.get('[data-kind-for="1:1"]');
+    kind.value = 'commonList'; await ui.root.emit('change', { target: kind }); await flush();
+    const selection = ui.get('[data-common-list-for="1:1"]');
+    assert.equal(selection.children.length, 8);
+    assert.equal(selection.value, '');
+    assert.match(ui.get('.node-inspector-note').textContent, /请选择具体的公共 List/);
+    assert.equal(ui.calls('save-node-overrides').length, 0, 'incomplete choices remain local');
+    await ui.goToConfirm();
+    assert.equal(ui.get('#import-button').disabled, true);
+    await ui.get('#import-button').emit('click'); await flush();
+    assert.equal(ui.calls('import-selection').length, 0);
+    await ui.click('#workflow-back');
+    const choose = ui.get('[data-common-list-for="1:1"]');
+    choose.value = catalog[3].url; await ui.root.emit('change', { target: choose }); await flush();
+    assert.equal(ui.get('[data-action-for="1:1"]').value, 'generate');
+    assert.equal(ui.get('[data-node-id="1:1:child"] .node-action-badge').textContent, '忽略');
+    const saved = ui.calls('save-node-overrides').at(-1).args[1][0];
+    assert.equal(saved.kind, 'commonList'); assert.equal(saved.commonListPrefab, catalog[3].url);
+    await ui.goToConfirm(); await ui.click('#import-button'); await flush();
+    const payload = ui.calls('import-selection').at(-1).args[0].overrides;
+    assert.equal(payload[0].commonListPrefab, catalog[3].url);
+    assert.equal(payload[1].action, 'ignore');
+    await ui.click('#workflow-back');
+    const normal = ui.get('[data-kind-for="1:1"]'); normal.value = 'node';
+    await ui.root.emit('change', { target: normal }); await flush();
+    assert.equal(ui.root.querySelector('[data-common-list-for="1:1"]'), null);
+    assert.equal(ui.get('[data-node-id="1:1:child"] .node-action-badge').textContent, '生成');
+    const again = ui.get('[data-kind-for="1:1"]'); again.value = 'commonList';
+    await ui.root.emit('change', { target: again }); await flush();
+    assert.equal(ui.get('[data-common-list-for="1:1"]').value, catalog[3].url);
+});
+
+test('remembered common List selections follow PNG and retain independent raster Button choices across reopen', async (t) => {
+    const catalog = require('../dist/common-list').COMMON_LIST_PREFABS;
+    const document = design();
+    Object.assign(document.tree[0], { action: 'render', kind: 'sprite', renderSubtree: true,
+        patchCandidate: true, sliceMode: 'nine', reason: 'slice-resource' });
+    document.nodeOverrides = [{ id: '1:1', action: 'generate', kind: 'commonList',
+        commonListPrefab: catalog[0].url, nineSlice: false, explicit: true }];
+    const ui = await panelFixture(t, { initial: { document }, handlers: { 'import-selection': () => ({ created: 1 }) } });
+    assert.equal(ui.get('[data-action-for="1:1"]').value, 'generate');
+    assert.equal(ui.get('[data-patch-for="1:1"]').checked, false);
+    const action = ui.get('[data-action-for="1:1"]');
+    assert.deepEqual(action.children.map((option) => option.value), ['ignore', 'generate', 'render', 'transform']);
+    action.value = 'render'; await ui.root.emit('change', { target: action }); await flush();
+    assert.equal(ui.get('[data-action-for="1:1"]').value, 'render');
+    assert.equal(ui.get('[data-patch-for="1:1"]').checked, true);
+    assert.equal(ui.root.querySelector('[data-common-list-for="1:1"]'), null);
+    const rasterKind = ui.get('[data-kind-for="1:1"]');
+    assert.deepEqual(rasterKind.children.map((option) => option.value), ['sprite', 'button']);
+    rasterKind.value = 'button'; await ui.root.emit('change', { target: rasterKind }); await flush();
+    const generate = ui.get('[data-action-for="1:1"]'); generate.value = 'generate';
+    await ui.root.emit('change', { target: generate }); await flush();
+    assert.equal(ui.get('[data-kind-for="1:1"]').value, 'commonList');
+    assert.equal(ui.get('[data-common-list-for="1:1"]').value, catalog[0].url);
+    const png = ui.get('[data-action-for="1:1"]'); png.value = 'render';
+    await ui.root.emit('change', { target: png }); await flush();
+    assert.equal(ui.get('[data-kind-for="1:1"]').value, 'button');
+    const saved = ui.calls('save-node-overrides').at(-1).args[1][0];
+    assert.equal(saved.action, 'render'); assert.equal(saved.kind, 'button');
+    assert.equal(saved.commonListPrefab, catalog[0].url);
+    await ui.goToConfirm(); await ui.click('#import-button'); await flush();
+    const imported = ui.calls('import-selection').at(-1).args[0].overrides[0];
+    assert.equal(imported.action, 'render'); assert.equal(imported.kind, 'button');
+    assert.equal(imported.commonListPrefab, catalog[0].url);
+
+    const restored = design(); restored.nodeOverrides = [saved];
+    const reopened = await panelFixture(t, { initial: { document: restored } });
+    assert.equal(reopened.get('[data-kind-for="1:1"]').value, 'button');
+    const restoreGenerate = reopened.get('[data-action-for="1:1"]'); restoreGenerate.value = 'generate';
+    await reopened.root.emit('change', { target: restoreGenerate }); await flush();
+    assert.equal(reopened.get('[data-kind-for="1:1"]').value, 'commonList');
+    assert.equal(reopened.get('[data-common-list-for="1:1"]').value, catalog[0].url);
+});
+
+test('name blur and background readiness preserve inspector select elements', async (t) => {
+    const operation = deferred();
+    const ui = await panelFixture(t, { handlers: { 'get-preview': () => operation.promise } });
+    await ui.get('#tree').emit('click', { target: ui.get('[data-node-id="1:1"]') }); await flush();
+    const action = ui.get('[data-action-for="1:1"]');
+    const kind = ui.get('[data-kind-for="1:1"]');
+    const name = ui.get('[data-name-for="1:1"]'); name.value = '  Renamed Screen  ';
+    await ui.root.emit('change', { target: name }); await flush();
+    assert.equal(ui.get('[data-action-for="1:1"]'), action);
+    assert.equal(ui.get('[data-kind-for="1:1"]'), kind);
+    assert.equal(name.value, 'Renamed Screen');
+    assert.match(action.getAttribute('aria-label'), /Renamed Screen/);
+    ui.panel.methods.onProgress({ phase: 'idle', value: 1, message: 'Ready' });
+    assert.equal(ui.get('[data-kind-for="1:1"]'), kind);
+    operation.resolve({ url: 'data:image/png;base64,AA==' }); await flush();
+    assert.equal(ui.get('[data-action-for="1:1"]'), action);
+    assert.equal(ui.get('[data-kind-for="1:1"]'), kind);
+});
+
 test('freshly fetched inspector controls unlock while Figma slice definitions stay locked on', async (t) => {
     for (const patchCandidate of [false, true]) {
         const fetched = design();
@@ -524,6 +621,38 @@ async function batchFixture(t, options = {}) {
         assert.equal(ui.step(), 2);
     } };
 }
+
+test('batch frames retain independent common List choices and block an incomplete selected frame', async (t) => {
+    const catalog = require('../dist/common-list').COMMON_LIST_PREFABS;
+    const ui = await batchFixture(t, { handlers: {
+        'import-batch': () => ({ id: 'common-list-batch', stopped: false, completed: 0, total: 2, items: [] }),
+    } });
+    await ui.configure();
+    const firstKind = ui.get('[data-kind-for="1:1"]'); firstKind.value = 'commonList';
+    await ui.root.emit('change', { target: firstKind });
+    const firstChoice = ui.get('[data-common-list-for="1:1"]'); firstChoice.value = catalog[0].url;
+    await ui.root.emit('change', { target: firstChoice }); await flush();
+    const name = ui.get('[data-name-for="1:1"]'); name.value = 'First_List';
+    await ui.root.emit('change', { target: name }); await flush();
+    await ui.click(`[data-batch-frame="${ui.items[1].id}"]`); await flush();
+    const secondKind = ui.get('[data-kind-for="2:1"]'); secondKind.value = 'commonList';
+    await ui.root.emit('change', { target: secondKind }); await flush();
+    await ui.click(`[data-batch-frame="${ui.items[0].id}"]`); await flush();
+    assert.equal(ui.get('[data-name-for="1:1"]').value, 'First_List');
+    assert.equal(ui.get('[data-common-list-for="1:1"]').value, catalog[0].url);
+    await ui.goToConfirm();
+    assert.equal(ui.get('#import-button').disabled, true, 'an inactive selected frame still needs its second choice');
+    await ui.click('#workflow-back');
+    await ui.click(`[data-batch-frame="${ui.items[1].id}"]`); await flush();
+    const secondChoice = ui.get('[data-common-list-for="2:1"]'); secondChoice.value = catalog[1].url;
+    await ui.root.emit('change', { target: secondChoice }); await flush();
+    await ui.goToConfirm(); await ui.click('#import-button'); await flush();
+    const payload = ui.calls('import-batch').at(-1).args[0];
+    for (const [index, item] of payload.items.entries()) {
+        const root = item.overrides.find((value) => value.id === ui.items[index].rootId);
+        assert.equal(root.kind, 'commonList'); assert.equal(root.commonListPrefab, catalog[index].url);
+    }
+});
 
 test('batch restoration and frame switching retain Figma slices over historical off overrides', async (t) => {
     const first = frameItem('1:1', 'Home_ui'), second = frameItem('2:1', 'Bag_ui');

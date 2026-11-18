@@ -22,6 +22,7 @@ global.Editor = {
 };
 
 const { decisionMap, methods, patchNodeNames } = require('../dist/main');
+const { COMMON_LIST_PREFABS } = require('../dist/common-list');
 
 function settings(scale) {
     return {
@@ -37,6 +38,22 @@ function settings(scale) {
         fontMap: {},
     };
 }
+
+test('saved public List selections retain the chosen path when a node is renamed', async (t) => {
+    const fileKey = 'list-override-test';
+    const selection = COMMON_LIST_PREFABS[1];
+    const original = { id: '4:1', action: 'generate', kind: 'commonList', nineSlice: false,
+        explicit: true, commonListPrefab: selection.url };
+    t.after(() => methods.saveNodeOverrides(fileKey, [], [original.id]));
+    assert.deepEqual(await methods.saveNodeOverrides(fileKey, [original], [original.id]), [original]);
+    const [renamed] = await patchNodeNames(fileKey, [{ id: original.id, name: 'MyList', fallback: original }]);
+    assert.deepEqual(renamed, { ...original, name: 'MyList' });
+    const raster = { ...renamed, action: 'render', kind: 'button' };
+    assert.deepEqual(await methods.saveNodeOverrides(fileKey, [raster], [original.id]), [raster]);
+    const [switched] = await methods.saveNodeOverrides(fileKey,
+        [{ ...renamed, kind: 'node' }], [original.id]);
+    assert.equal(switched.commonListPrefab, undefined);
+});
 
 test('recognized Figma slice decisions outrank an explicit opt-out while ignore still prevents import', () => {
     const tree = [{

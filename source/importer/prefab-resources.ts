@@ -30,7 +30,7 @@ export function collectPrefabReferences(
     const visit = (node: FigmaNode): void => {
         const action = decision(node).action;
         if (action === 'ignore' || (!importHiddenLayers && node.visible === false)) return;
-        if (node.prefabName?.trim()) { result.push(node); return; }
+        if (node.prefabName?.trim() || node.prefabPath !== undefined) { result.push(node); return; }
         if (action === 'render' || action === 'transform' || decision(node).nineSlice) return;
         node.children.forEach(visit);
     };
@@ -62,10 +62,12 @@ export async function resolvePrefabReferences(
     const forbiddenUrls = new Set([...options.forbiddenUrls ?? []].map(urlKey));
     const forbiddenUuids = new Set([...options.forbiddenUuids ?? []].map(normalizeCocosUuid));
     const byName = new Map<string, PrefabCandidate[]>();
+    const byUrl = new Map<string, PrefabCandidate>();
     const byUuid = new Map<string, PrefabCandidate>();
     for (const candidate of candidates) {
         const key = nameKey(candidate.name);
         byName.set(key, [...byName.get(key) ?? [], candidate]);
+        byUrl.set(candidate.url, candidate);
         try {
             const meta = JSON.parse(await readFile(`${candidate.path}.meta`, 'utf8'));
             if (typeof meta.uuid === 'string') {
@@ -117,14 +119,38 @@ export async function resolvePrefabReferences(
     const resolved = new Map<string, PrefabAssetSpec>();
     for (const node of nodes) {
         checkCancelled();
-        const name = node.prefabName!;
-        if (/[\\/\u0000-\u001f]/.test(name) || !nameKey(name)) {
-            throw new Error(`节点“${node.name}”的 prefab 参数必须填写 Prefab 名称：${name}`);
+        const selectedUrl = node.prefabPath;
+        let name: string;
+        let key: string;
+        let named: PrefabCandidate[];
+        if (selectedUrl !== undefined) {
+            const prefix = 'db://assets/';
+            const segments = typeof selectedUrl === 'string' && selectedUrl.startsWith(prefix)
+                ? selectedUrl.slice(prefix.length).split('/') : [];
+            if (!segments.length || /[\\\u0000-\u001f]/.test(selectedUrl)
+                || segments.some((part) => !part || part === '.' || part === '..')
+                || !/\.prefab$/i.test(selectedUrl)) {
+                throw new Error(`节点“${node.name}”的 Prefab 资源路径无效，请从公共组件列表重新选择。`);
+            }
+            const selected = byUrl.get(selectedUrl);
+            if (!selected) {
+                throw new Error(`节点“${node.name}”选择的 Prefab 在项目 assets 中不存在，请重新选择：${selectedUrl}`);
+            }
+            // A catalog selection identifies one asset, even when other assets
+            // have the same name. Never normalize or fall back to a name match.
+            name = selected.name;
+            key = `path:${selectedUrl}`;
+            named = [selected];
+        } else {
+            name = node.prefabName ?? '';
+            if (/[\\/\u0000-\u001f]/.test(name) || !nameKey(name)) {
+                throw new Error(`节点“${node.name}”的 prefab 参数必须填写 Prefab 名称：${name}`);
+            }
+            key = `name:${nameKey(name)}`;
+            named = byName.get(nameKey(name)) ?? [];
         }
-        const key = nameKey(name);
         const cached = resolved.get(key);
         if (cached) { result.set(node.id, cached); continue; }
-        const named = byName.get(key) ?? [];
         const matches = named.filter((candidate) => !forbiddenUrls.has(urlKey(candidate.url))
             && !(candidate.uuid && forbiddenUuids.has(candidate.uuid)));
         if (!matches.length && named.length) {

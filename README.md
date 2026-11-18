@@ -1,5 +1,20 @@
 # Figma Importer for Cocos Creator
 
+### 1.0.68 · 2026-11-16 用组件描述标记 Prefab 引用
+
+在 Figma 主组件的 Description（描述）中单独写一行，即可引用项目内已有的 Prefab，无需添加或绑定隐藏文字节点：
+
+```text
+prefab=CommonItemIcon
+```
+
+- 同时接受 `prefab:CommonItemIcon`。完整文件和节点链接均按组件精确 ID 读取描述；实例只使用其 `componentId` 对应的组件元数据，不按图层或组件名称猜测。主组件可用自身描述或同 ID 元数据；组件集自身的描述可直接使用，但不自动继承给变体或实例。
+- 兼容旧 `prefab` TEXT 组件属性，旧有效属性优先；显式空值表示禁用引用，不回退到描述。描述中多个不同的 Prefab 值会报冲突；普通说明行以及 FRAME/TEXT 图层的描述不触发引用。
+- 迁移时先填写组件描述，再删除不再使用的 `prefab` TEXT 属性，才能解除该未绑定属性导致的 Figma `Invalid assets`。仅把旧属性留空会禁用描述引用。跨文件组件库需发布后，在使用方文件接收组件更新，再在插件中重新读取设计；已有批量条目需先移除再重新添加。插件不会额外请求远端尚未发布的描述。
+- 名称匹配、原 UUID 关联、内部子树保留以及普通引用 Scale / `Popup` 前缀根宽高规则沿用现有流程。该入口只识别要引用的现有 Cocos Prefab，不自动把 Figma 主组件内部改动同步到源 Prefab。
+
+更新扩展后完整重启 Creator，再重新读取并导入。本轮完整 `npm test` 693/693，含类型、构建及 Cocos/MCP 分发检查；已同步 AJ 工程，66 个运行文件 SHA-256 校验一致。Figma 库发布、使用方接收更新和业务工程导入仍需实际验收。
+
 ### 1.0.67 · 2026-11-13 Button ZoomScale 1.15 与 Figma 母组件倍率
 
 - 生成或设置的 Button 使用 `SCALE` 过渡，`zoomScale=1.15`，时长仍为 `0.1` 秒；引用 Prefab 内部的 Button 不扫描或改写。
@@ -249,6 +264,10 @@ Cocos Creator 必须已经打开目标项目并启用本扩展，但 Figma Impor
 文字节点始终按 Cocos `Label` 导入，不会因为渐变、阴影或复杂填充而导出 PNG 切图。字号严格匹配 Figma 面板显示值，不乘导入倍率，并按 Figma 面板精度最多保留两位小数：内部值 `17.8873233795166` 显示为 `17.89` 时写入 Cocos `17.89`，Figma `18` 和 `24.5` 仍分别对应 Cocos `18` 和 `24.5`。字体描边直接写入 `Label.enableOutline`、`Label.outlineColor` 和 `Label.outlineWidth`，不再添加额外的 `LabelOutline` 组件。所有文字使用 `Label.Overflow.NONE`：无显式换行符的单行文字按 Figma 参考框水平、竖直居中；包含显式换行符的多行文字按参考框左上对齐。插件先加载映射字体，再让 Cocos 完成最终字体度量和位置补偿。Cocos 3.8.7 在 `NONE` 下会强制关闭自动换行，因此 Figma 自动折行但没有手动换行符的文本会在面板显示警告。启用本地同名资源目录时，如果一个容器节点自身命中同名 PNG 资源，会把该资源作为整层 Sprite 使用，并跳过其内部子节点导入。
 
 节点类型使用 Cocos 组件语义：`Node`、`Sprite`、`Label`、`Button`、`ScrollView`、`Layout`。滚动节点使用 `ScrollView → view（Mask）→ content（Layout）` 标准结构。
+
+要替换列表模块，先将导入方式设为「生成」，再将节点类型设为「公共 List 预制体」并挑选具体资源。所选 Prefab 的关联实例直接占据原节点的位置，沿用该节点名，并适配原框体宽高。原图层及其子节点的资源会跳过。切换到「PNG 整层」会按图片导入，切回「生成」可恢复 List 选择。以 Frame 链接导出新的 Prefab 时，选择 Frame 内的模块做替换。
+
+公共 List 会读取被替换节点自身 Figma 自动布局里的固定间距，按原数值设置实例。`0` 是有效值。缺少固定间距时使用所选 Prefab 的默认值，重新导入时也会按此规则恢复默认。
 
 所有导入节点以及 ScrollView 自动生成的 `view/content` 都在建树时直接使用 Cocos 默认中心锚点 `(0.5, 0.5)`。插件会依据父节点实际锚点、尺寸和原始 Figma 左上坐标计算中心位置，不经过导入后的二次调整；当滚动内容大于视口时，会先确定 content 最终尺寸并补偿位置，使它的左上边界始终与 view 对齐。
 

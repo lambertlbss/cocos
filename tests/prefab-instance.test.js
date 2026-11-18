@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { configurePrefabAttachment, ownedPrefabAttachment, rememberPrefabAttachment,
+const { createLinkedPrefabInstance, configurePrefabAttachment, ownedPrefabAttachment, rememberPrefabAttachment,
     removeOwnedPrefabAttachment } = require('../dist/prefab-instance');
 
 function carrierFixture(t) {
@@ -25,6 +25,29 @@ function carrierFixture(t) {
     t.after(() => { global.cce = previous; });
     return { carrier, calls };
 }
+
+test('direct native creation retains authored position and does not register a carrier attachment', async (t) => {
+    const f = carrierFixture(t);
+    const instance = await createLinkedPrefabInstance(f.carrier, { uuid: 'native-asset' });
+    assert.equal(instance.parent, f.carrier);
+    assert.equal(instance._prefab.root, instance);
+    assert.deepEqual(instance.position, { x: 7, y: 9, z: 0 });
+    assert.equal(instance._prefab.fileId, 'source-file');
+    assert.equal(ownedPrefabAttachment(f.carrier), undefined);
+    assert.deepEqual(f.calls, [{ parent: 'carrier', assetUuid: 'native-asset', type: 'cc.Prefab',
+        unlinkPrefab: false, snapshot: false, nameIncrease: false, autoAdaptToCreate: false }]);
+});
+
+test('direct native creation rejects self and ancestor asset cycles before calling Creator', async (t) => {
+    const f = carrierFixture(t);
+    f.carrier._prefab = { asset: { uuid: 'native-asset' } };
+    await assert.rejects(createLinkedPrefabInstance(f.carrier, { uuid: 'NATIVE-ASSET' }), /自身或祖先/);
+    delete f.carrier._prefab;
+    f.carrier.parent = { _prefab: { asset: { uuid: 'native-asset' } } };
+    await assert.rejects(createLinkedPrefabInstance(f.carrier, { uuid: 'native-asset' }), /自身或祖先/);
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.carrier.children.length, 0);
+});
 
 test('scene-only attachment ownership survives repeated imports and can be restored only from exact evidence', async (t) => {
     const f = carrierFixture(t);

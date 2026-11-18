@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const { FigmaImporterMcpApi } = require('../dist/mcp-api');
+const { COMMON_LIST_PREFABS } = require('../dist/common-list');
 
 function treeNode(value) {
     return {
@@ -188,6 +189,9 @@ function createHostFixture() {
         mutateOverrides(value) {
             document = { ...document, nodeOverrides: value.map((item) => ({ ...item })) };
         },
+        mutateTree(value) {
+            document = { ...document, tree: value };
+        },
         setImportHandler(value) {
             importHandler = value;
         },
@@ -212,6 +216,192 @@ async function rejectsWithCode(operation, code) {
         return true;
     });
 }
+
+test('CommonList selections are atomic catalog-backed references with suppressed descendants', async () => {
+    const { api, saveCalls, importCalls } = createHostFixture();
+    const documentSessionId = await fetchSession(api);
+    const commonListPrefab = COMMON_LIST_PREFABS[0].url;
+    const selected = await api.invoke('updateNodes', {
+        documentSessionId, updates: [{ nodeId: 'panel', commonListPrefab }],
+    });
+    assert.deepEqual(selected.updated, [{ id: 'panel', action: 'generate', kind: 'commonList',
+        nineSlice: false, explicit: true, commonListPrefab }]);
+    assert.equal(saveCalls.length, 1);
+    const listed = await api.invoke('listNodes', { documentSessionId, limit: 200 });
+    const panel = listed.nodes.find(node => node.nodeId === 'panel');
+    assert.equal(panel.kind, 'commonList');
+    assert.equal(panel.commonListPrefab, commonListPrefab);
+    assert.equal(panel.action, 'generate');
+    for (const nodeId of ['btn', 'title']) {
+        const child = listed.nodes.find(node => node.nodeId === nodeId);
+        assert.equal(child.action, 'ignore');
+        assert.equal(child.suppressed, true);
+    }
+    const filtered = await api.invoke('listNodes', { documentSessionId, kinds: ['commonList'] });
+    assert.deepEqual(filtered.nodes.map(node => node.nodeId), ['panel']);
+    await api.invoke('importDocument', { documentSessionId, operationId: 'common-list-import', confirm: true });
+    const overrides = importCalls[0].request.overrides;
+    assert.equal(overrides.find(node => node.id === 'panel').commonListPrefab, commonListPrefab);
+    assert.equal(overrides.find(node => node.id === 'title').action, 'ignore');
+});
+
+test('CommonList replaces slicing, supports ignore and renaming, and clears on a kind change', async () => {
+    const { api } = createHostFixture();
+    const documentSessionId = await fetchSession(api);
+    const commonListPrefab = COMMON_LIST_PREFABS[1].url;
+    await api.invoke('updateNodes', { documentSessionId, updates: [{ nodeId: 'btn', commonListPrefab }] });
+    let listed = await api.invoke('listNodes', { documentSessionId });
+    let selected = listed.nodes.find(node => node.nodeId === 'btn');
+    assert.equal(selected.action, 'generate');
+    assert.equal(selected.kind, 'commonList');
+    assert.equal(selected.nineSlice, false);
+    assert.equal(selected.patchCandidate, false);
+    await api.invoke('updateNodes', { documentSessionId, updates: [{ nodeId: 'btn', action: 'ignore' }] });
+    listed = await api.invoke('listNodes', { documentSessionId });
+    selected = listed.nodes.find(node => node.nodeId === 'btn');
+    assert.equal(selected.action, 'ignore');
+    assert.equal(selected.commonListPrefab, commonListPrefab);
+    await api.invoke('renameNodes', { documentSessionId, renames: [{ nodeId: 'btn', name: 'List Button' }] });
+    const restored = await api.invoke('updateNodes', {
+        documentSessionId, updates: [{ nodeId: 'btn', action: 'generate', kind: 'commonList' }],
+    });
+    assert.equal(restored.updated[0].commonListPrefab, commonListPrefab);
+    assert.equal(restored.updated[0].name, 'List Button');
+    const changed = await api.invoke('updateNodes', { documentSessionId, updates: [{ nodeId: 'btn', kind: 'node' }] });
+    assert.equal(changed.updated[0].kind, 'node');
+    assert.equal(changed.updated[0].commonListPrefab, undefined);
+});
+
+test('CommonList rejects incomplete, conflicting and non-catalog selections before saving a batch', async () => {
+    const { api, saveCalls } = createHostFixture();
+    const documentSessionId = await fetchSession(api);
+    const commonListPrefab = COMMON_LIST_PREFABS[0].url;
+    for (const update of [
+        { kind: 'commonList' },
+        { commonListPrefab: commonListPrefab.replace('.prefab', '.prefab/../Other.prefab') },
+        { commonListPrefab: commonListPrefab.toUpperCase() },
+        { commonListPrefab: null },
+        { kind: 'commonList', action: 'render' },
+        { commonListPrefab, nineSlice: true },
+    ]) {
+        await rejectsWithCode(api.invoke('updateNodes', { documentSessionId,
+            updates: [{ nodeId: 'title', kind: 'label' }, { nodeId: 'panel', ...update }],
+        }), 'INVALID_REQUEST');
+        assert.equal(saveCalls.length, 0);
+    }
+});
+
+test('explicit actions bypass a remembered CommonList and generate restores it without erasing PNG type changes', async () => {
+    const { api, importCalls } = createHostFixture();
+    const documentSessionId = await fetchSession(api);
+    const commonListPrefab = COMMON_LIST_PREFABS[0].url;
+    for (const action of ['render', 'transform', 'ignore']) {
+        const result = await api.invoke('updateNodes', {
+            documentSessionId, updates: [{ nodeId: 'panel', commonListPrefab, action }],
+        });
+        assert.equal(result.updated[0].action, action, 'an explicit action outranks selecting a Prefab');
+        assert.equal(result.updated[0].commonListPrefab, commonListPrefab);
+        const listed = await api.invoke('listNodes', { documentSessionId });
+        const panel = listed.nodes.find(node => node.nodeId === 'panel');
+        assert.equal(panel.action, action);
+        assert.equal(panel.kind, action === 'render' ? 'sprite' : 'node');
+        assert.equal(panel.commonListPrefab, commonListPrefab);
+        await api.invoke('importDocument', {
+            documentSessionId, operationId: `common-list-bypass-${action}`, confirm: true,
+        });
+        const sent = importCalls.at(-1).request.overrides.find(node => node.id === 'panel');
+        assert.equal(sent.action, action);
+        assert.equal(sent.commonListPrefab, commonListPrefab);
+    }
+    const button = await api.invoke('updateNodes', {
+        documentSessionId, updates: [{ nodeId: 'panel', action: 'render', kind: 'button' }],
+    });
+    assert.equal(button.updated[0].commonListPrefab, commonListPrefab);
+    const png = await api.invoke('listNodes', { documentSessionId });
+    assert.equal(png.nodes.find(node => node.nodeId === 'panel').kind, 'button');
+    const restored = await api.invoke('updateNodes', {
+        documentSessionId, updates: [{ nodeId: 'panel', action: 'generate' }],
+    });
+    assert.equal(restored.updated[0].kind, 'commonList');
+    assert.equal(restored.updated[0].commonListPrefab, commonListPrefab);
+    const generatedButton = await api.invoke('updateNodes', {
+        documentSessionId, updates: [{ nodeId: 'panel', action: 'generate', kind: 'button' }],
+    });
+    assert.equal(generatedButton.updated[0].kind, 'button');
+    assert.equal(generatedButton.updated[0].commonListPrefab, undefined);
+    const dormant = await api.invoke('updateNodes', {
+        documentSessionId, updates: [{ nodeId: 'panel', action: 'render', kind: 'button',
+            commonListPrefab: COMMON_LIST_PREFABS[1].url }],
+    });
+    assert.equal(dormant.updated[0].action, 'render');
+    assert.equal(dormant.updated[0].kind, 'button');
+    assert.equal(dormant.updated[0].commonListPrefab, COMMON_LIST_PREFABS[1].url);
+});
+
+test('a dormant CommonList retains its explicit PNG strategy instead of projecting a List boundary', async () => {
+    const { api, mutateTree, mutateOverrides, importCalls } = createHostFixture();
+    const documentSessionId = await fetchSession(api);
+    const list = treeNode({ id: 'list', name: 'List', children: [treeNode({ id: 'leaf', name: 'Leaf' })] });
+    const outer = { ...treeNode({ id: 'outer', name: 'img_wrapper', action: 'render',
+        reason: 'prefix-merge', children: [list] }), renderSubtree: true };
+    mutateTree([treeNode({ id: 'root', name: 'Root', children: [outer] })]);
+    mutateOverrides([{ id: 'list', action: 'render', kind: 'commonList', nineSlice: false, explicit: true,
+        commonListPrefab: COMMON_LIST_PREFABS[0].url }]);
+    const listed = await api.invoke('listNodes', { documentSessionId });
+    const nodes = new Map(listed.nodes.map(node => [node.nodeId, node]));
+    // A deliberate child strategy still protects the prefix boundary; it never
+    // becomes an active List or forces a reference-generated ancestor.
+    assert.equal(nodes.get('list').preferredAction, 'render');
+    assert.notEqual(nodes.get('list').kind, 'commonList');
+    assert.equal(Boolean(nodes.get('outer').warning?.includes('公共 List')), false);
+    await api.invoke('importDocument', { documentSessionId, operationId: 'common-list-dormant-ancestor', confirm: true });
+    const sent = importCalls[0].request.overrides.find(node => node.id === 'list');
+    assert.equal(sent.action, 'render');
+});
+
+test('CommonList changes invalidate pagination and import fingerprints even after an external profile edit', async () => {
+    const { api, mutateOverrides } = createHostFixture();
+    const documentSessionId = await fetchSession(api);
+    const override = { id: 'panel', action: 'generate', kind: 'commonList', nineSlice: false,
+        explicit: true, commonListPrefab: COMMON_LIST_PREFABS[0].url };
+    mutateOverrides([override]);
+    const firstPage = await api.invoke('listNodes', { documentSessionId, limit: 1 });
+    await api.invoke('importDocument', { documentSessionId, operationId: 'common-list-fingerprint', confirm: true });
+    mutateOverrides([{ ...override, commonListPrefab: COMMON_LIST_PREFABS[1].url }]);
+    await rejectsWithCode(api.invoke('listNodes', { documentSessionId, limit: 1, cursor: firstPage.nextCursor }), 'INVALID_CURSOR');
+    await rejectsWithCode(api.invoke('importDocument', {
+        documentSessionId, operationId: 'common-list-fingerprint', confirm: true,
+    }), 'OPERATION_ID_CONFLICT');
+});
+
+test('CommonList preview cancels automatic ancestor raster and fold boundaries while explicit raster remains terminal', async () => {
+    for (const explicit of [false, true]) {
+        const { api, mutateTree, mutateOverrides, importCalls } = createHostFixture();
+        const documentSessionId = await fetchSession(api);
+        const leaf = treeNode({ id: 'leaf', name: 'title', type: 'TEXT', kind: 'label' });
+        const list = treeNode({ id: 'list', name: 'List', children: [leaf] });
+        const outer = { ...treeNode({ id: 'outer', name: 'img_wrapper', action: 'render',
+            reason: 'prefix-merge', children: [list] }), renderSubtree: true,
+            fold: 'single-image', absorbedNodeIds: ['list', 'leaf'] };
+        mutateTree([treeNode({ id: 'root', name: 'Root', children: [outer] })]);
+        mutateOverrides([
+            { id: 'list', action: 'generate', kind: 'commonList', nineSlice: false, explicit: true,
+                commonListPrefab: COMMON_LIST_PREFABS[0].url },
+            ...(explicit ? [{ id: 'outer', action: 'render', kind: 'sprite', nineSlice: false, explicit: true }] : []),
+        ]);
+        const listed = await api.invoke('listNodes', { documentSessionId });
+        const nodes = new Map(listed.nodes.map(node => [node.nodeId, node]));
+        assert.equal(nodes.get('outer').action, explicit ? 'render' : 'generate');
+        assert.equal(nodes.get('list').suppressed, explicit);
+        assert.equal(nodes.get('list').action, explicit ? 'ignore' : 'generate');
+        assert.equal(nodes.get('leaf').suppressed, true);
+        if (!explicit) assert.equal(nodes.get('outer').fold, undefined);
+        await api.invoke('importDocument', { documentSessionId,
+            operationId: `common-list-ancestor-${explicit}`, confirm: true });
+        assert.equal(importCalls[0].request.overrides.find(node => node.id === 'list').action,
+            explicit ? 'ignore' : 'generate');
+    }
+});
 
 test('document sessions bind stable pagination cursors and invalidate old sessions', async () => {
     const { api } = createHostFixture();

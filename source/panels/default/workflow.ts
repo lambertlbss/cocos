@@ -9,6 +9,7 @@ interface WorkflowContext {
     actions: Map<string, ImportAction>;
     busy: boolean;
     runtimeCompatible: boolean;
+    validationError?: string;
     settings: ImportSettings;
     batch?: BatchWorkflowContext;
 }
@@ -280,7 +281,8 @@ export class PanelWorkflow {
         back.textContent = this.step === 4 ? '返回节点配置' : '上一步';
         const importing = this.get<HTMLButtonElement>('#import-button');
         importing.hidden = this.step !== 3;
-        importing.disabled = locked || !hasDocument || !context.runtimeCompatible || this.selectedCount() === 0 || Boolean(batch?.conflicts);
+        importing.disabled = locked || !hasDocument || !context.runtimeCompatible || this.selectedCount() === 0
+            || Boolean(batch?.conflicts) || Boolean(context.validationError);
         const cancel = this.get<HTMLButtonElement>('#cancel-import');
         const cancellable = locked && this.pending !== null;
         cancel.hidden = !cancellable;
@@ -312,12 +314,13 @@ export class PanelWorkflow {
             advanced.textContent = `本地目录 ${folders} 项 · 字体映射 ${fonts} 项 · 可按需展开`;
         }
         this.get('#action-note').textContent = !context.runtimeCompatible ? '主进程与面板版本不一致，请保存项目并完整重启 Cocos Creator。'
-            : this.step === 1 ? '成功读取后进入第 2 步，已有项目设置会继续保留。'
+            : context.validationError ?? (
+                this.step === 1 ? '成功读取后进入第 2 步，已有项目设置会继续保留。'
                 : this.step === 2 ? batch ? '点击上方标签切换界面，当前界面的修改会自动保留。' : '可以沿用当前策略；下一步核对输出位置。'
                     : this.step === 3 ? this.cancelling ? '等待后台任务结束后，可以再次调整设置。'
                         : batch?.conflicts ? '存在重复的 Prefab 名称，请在导入清单中改名。'
                         : prefab ? '预制体自动写入所选目录并打开；同名资源按现有规则复用。' : '导入到当前场景 Canvas 根节点下。'
-                        : '结果检查不会重新执行导入。';
+                        : '结果检查不会重新执行导入。');
         const footnote = this.host.querySelector('#workflow-footnote');
         if (footnote) {
             footnote.textContent = this.cancelled ? '操作已取消，配置已保留。' : '';

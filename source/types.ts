@@ -1,4 +1,5 @@
 import type { BatchProgress } from './batch-types';
+import type { PrefabInstanceAttachment } from './prefab-instance';
 
 export type ImportAction = 'ignore' | 'generate' | 'render' | 'transform';
 
@@ -13,7 +14,8 @@ export type NodeKind =
     | 'richText'
     | 'button'
     | 'scrollView'
-    | 'layout';
+    | 'layout'
+    | 'commonList';
 
 export type NodeSemanticRole =
     | 'root'
@@ -55,6 +57,8 @@ export interface ImportDecision {
     explicit?: boolean;
     /** 最终写入 Cocos 的节点名；不改变 Figma 原始语义名与资源匹配。 */
     name?: string;
+    /** Public List selection, stored as an allowlisted AssetDB URL. */
+    commonListPrefab?: string;
 }
 
 export interface VisualFoldPlan {
@@ -154,8 +158,10 @@ export interface FigmaNode {
     isMask?: boolean;
     maskType?: string;
     componentId?: string;
-    /** 当前节点自身 TEXT 组件参数 prefab 指定的项目 Prefab 名称。 */
+    /** 组件描述 prefab= 标记或兼容的 TEXT 参数指定的项目 Prefab 名称。 */
     prefabName?: string;
+    /** Exact AssetDB URL for a selected public List Prefab. */
+    prefabPath?: string;
     /** Figma 实例相对其真正母组件的各轴倍率，不含导入倍率。 */
     prefabScale?: { x: number; y: number };
     prefabScaleWarning?: string;
@@ -177,6 +183,8 @@ export interface FigmaNode {
     characters?: string;
     style?: FigmaTextStyle;
     layoutMode?: string;
+    /** Fixed gaps present in the Figma response. Missing values retain List defaults. */
+    commonListSpacing?: CommonListSpacing;
     layoutWrap?: string;
     layoutPositioning?: string;
     primaryAxisAlignItems?: string;
@@ -196,6 +204,12 @@ export interface FigmaNode {
     };
 }
 
+export interface CommonListSpacing {
+    primary?: number;
+    x?: number;
+    y?: number;
+}
+
 /** Read-only mother-component geometry retained outside an extracted Frame tree. */
 export type FigmaComponentGeometry = Pick<FigmaNode,
     'id' | 'type' | 'size' | 'absoluteBoundingBox' | 'relativeTransform' | 'rotation'>;
@@ -209,6 +223,7 @@ export interface TreeNodeDto {
     height: number;
     action: ImportAction;
     kind: NodeKind;
+    commonListPrefab?: string;
     /** 智能模式是否应把该容器及其后代收口为当前节点的一张 PNG。 */
     renderSubtree?: boolean;
     patchCandidate: boolean;
@@ -239,7 +254,7 @@ export interface DocumentSession {
     tree: TreeNodeDto[];
     fonts: string[];
     /** REST components 元数据；remote 实例必须按发布 key 定位真正母组件。 */
-    components?: Record<string, { key?: string; remote?: boolean }>;
+    components?: Record<string, { key?: string; remote?: boolean; description?: string }>;
     componentNodes?: Map<string, FigmaComponentGeometry>;
 }
 
@@ -252,6 +267,8 @@ export interface ImportOverride {
     explicit?: boolean;
     /** 可选的 Cocos 节点名覆盖。 */
     name?: string;
+    /** Selected List URL, also saved while a different import action is active. */
+    commonListPrefab?: string;
 }
 
 export interface ImportSettings {
@@ -309,6 +326,9 @@ export interface SceneNodeSpec {
     kind: NodeKind;
     /** 普通引用使用 Figma 母组件相对倍率；Popup 前缀引用调整宽高。 */
     prefab?: PrefabAssetSpec;
+    /** A selected public List uses the replaced Figma node's width and height. */
+    prefabFitToFrame?: boolean;
+    commonListSpacing?: CommonListSpacing;
     prefabScale?: { x: number; y: number };
     prefabScaleWarning?: string;
     frame: Rect;
@@ -371,8 +391,8 @@ export interface PrefabSceneSyncContext {
     managedNodeFileIds: string[];
     managedComponentFileIds: string[];
     managedHelperFileIds: string[];
-    /** 承载节点稳定 fileId -> 嵌套 Prefab 实例身份。 */
-    prefabInstances?: Record<string, { assetUuid: string; instanceFileId: string }>;
+    /** 承载节点 fileId 或直接实例 fileId -> 关联 Prefab 实例身份。 */
+    prefabInstances?: Record<string, PrefabInstanceAttachment>;
 }
 
 export interface PrefabSceneSyncCapture {
@@ -380,7 +400,7 @@ export interface PrefabSceneSyncCapture {
     managedNodeFileIds: string[];
     managedComponentFileIds: string[];
     managedHelperFileIds: string[];
-    prefabInstances?: Record<string, { assetUuid: string; instanceFileId: string }>;
+    prefabInstances?: Record<string, PrefabInstanceAttachment>;
 }
 
 export interface PrefabEditingState {

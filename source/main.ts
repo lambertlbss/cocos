@@ -20,6 +20,7 @@ import {
 } from './figma/analyzer';
 import { parseDocument } from './figma/parser';
 import { resolvePrefabComponentScales } from './figma/component-scale';
+import { commonListPrefabForUrl } from './common-list';
 import {
     annotateTreeWithImportPlan,
     compileImportPlan,
@@ -198,6 +199,7 @@ const NODE_KINDS = new Set<NodeKind>([
     'button',
     'scrollView',
     'layout',
+    'commonList',
 ]);
 
 async function listFontAssets(): Promise<FontAssetOption[]> {
@@ -578,15 +580,67 @@ export function decisionMap(overrides: ImportOverride[], tree: TreeNodeDto[]): M
     addDefaults(tree);
     for (const item of overrides ?? []) {
         const name = sanitizeNodeName(item.name);
-        decisions.set(item.id, normalizeFigmaSliceDecision({
-            action: normalizeImportAction(item.action),
-            kind: NODE_KINDS.has(item.kind) ? item.kind : 'auto',
+        const action = normalizeImportAction(item.action);
+        const commonListPrefab = item.kind === 'commonList' || action !== 'generate'
+            ? commonListPrefabForUrl(item.commonListPrefab) : undefined;
+        if (item.kind === 'commonList' && action === 'generate' && !commonListPrefab) {
+            throw new Error(`节点“${name ?? item.id}”请选择有效的公共 List 预制体。`);
+        }
+        const decision: Decision = {
+            action,
+            kind: NODE_KINDS.has(item.kind) && (item.kind !== 'commonList' || action === 'generate')
+                ? item.kind : 'auto',
             nineSlice: item.nineSlice,
             explicit: item.explicit === true,
             ...(name ? { name } : {}),
-        }, figmaSlices.has(item.id)));
+            ...(commonListPrefab ? { commonListPrefab: commonListPrefab.url } : {}),
+        };
+        decisions.set(item.id, action === 'generate' && commonListPrefab ? {
+            ...decision,
+            nineSlice: false, explicit: true,
+        } : normalizeFigmaSliceDecision(decision, figmaSlices.has(item.id)));
     }
     return decisions;
+}
+
+/** Project explicit List selections onto the existing Prefab import path. */
+export function withCommonListReplacements(
+    document: DocumentSession,
+    decisions: ReadonlyMap<string, Decision>,
+): DocumentSession {
+    if (![...decisions.values()].some((decision) => decision.action !== 'ignore' && decision.commonListPrefab)) {
+        return document;
+    }
+    let nodeById: Map<string, FigmaNode> | undefined;
+    const visit = (node: FigmaNode): FigmaNode => {
+        const decision = decisions.get(node.id);
+        if (decision?.action === 'ignore') return node;
+        const selection = commonListPrefabForUrl(decision?.commonListPrefab);
+        let replacement: FigmaNode;
+        if (selection && decision?.action === 'generate') {
+            if (node.prefabPath === selection.url) return node;
+            replacement = {
+                ...node, prefabName: selection.name, prefabPath: selection.url,
+                absoluteBoundingBox: nodeFrame(node),
+                prefabScale: undefined, prefabScaleWarning: undefined,
+                isMask: false, children: [], fills: [], strokes: [],
+            };
+        } else if (selection && decision?.explicit && isTerminalAction(decision.action) && node.prefabName) {
+            // A previously replaced design component may itself carry a Prefab
+            // marker. When switching modes, use the chosen action for this slot.
+            replacement = { ...node, prefabName: undefined };
+        } else {
+            if (node.prefabName) return node;
+            const children = node.children.map(visit);
+            if (children.every((child, index) => child === node.children[index])) return node;
+            replacement = { ...node, children };
+        }
+        nodeById ??= new Map(document.nodeById);
+        nodeById.set(node.id, replacement);
+        return replacement;
+    };
+    const roots = document.roots.map(visit);
+    return nodeById ? { ...document, roots, nodeById } : document;
 }
 
 export function subtreeHasExplicitOverride(
@@ -615,16 +669,20 @@ function safeNodeOverride(value: unknown, fallbackId = ''): ImportOverride | nul
     const kind = typeof item.kind === 'string' && NODE_KINDS.has(item.kind as NodeKind)
         ? item.kind as NodeKind
         : 'auto';
-    const explicit = item.explicit === false ? false : true;
+    const action = normalizeImportAction(item.action);
+    const commonListPrefab = kind === 'commonList' || action !== 'generate'
+        ? commonListPrefabForUrl(item.commonListPrefab) : undefined;
+    const explicit = commonListPrefab ? true : item.explicit !== false && kind !== 'commonList';
     const name = sanitizeNodeName(item.name);
     if (!explicit && !name) return null;
     return {
         id,
-        action: normalizeImportAction(item.action),
-        kind,
-        nineSlice: item.nineSlice === true,
+        action,
+        kind: kind === 'commonList' && !commonListPrefab ? 'auto' : kind,
+        nineSlice: !(action === 'generate' && commonListPrefab) && item.nineSlice === true,
         explicit,
         ...(name ? { name } : {}),
+        ...(commonListPrefab ? { commonListPrefab: commonListPrefab.url } : {}),
     };
 }
 
@@ -802,6 +860,7 @@ export async function buildAssets(
     importSettings: ImportSettings,
     review: ImportReviewRecorder,
 ): Promise<AssetBuildResult> {
+    session = withCommonListReplacements(session, decisions);
     const hidden = hiddenLayerIds(session.roots, importSettings.importHiddenLayers !== false);
     const applyVisibility = (node: FigmaNode): void => {
         if (hidden.has(node.id)) decisions.set(node.id, {
@@ -1641,6 +1700,7 @@ export function makeSpec(
             opacity: node.opacity, visible: node.visible, clipsContent: false,
             cornerRadii: [0, 0, 0, 0], fills: [], strokes: [], strokeWeight: 0,
             relativeTransform: node.relativeTransform, prefab,
+            ...(node.prefabPath ? { prefabFitToFrame: true, commonListSpacing: node.commonListSpacing } : {}),
             ...(node.prefabScale ? { prefabScale: { ...node.prefabScale } } : {}),
             ...(node.prefabScaleWarning ? { prefabScaleWarning: node.prefabScaleWarning } : {}),
             flattenBoundary: true, planReason: 'prefab-reference', children: [],
@@ -2321,6 +2381,7 @@ export async function preflightPrefabReferences(
     document: DocumentSession, decisions: Map<string, Decision>, settings: ImportSettings,
     signal?: AbortSignal, forbiddenUrls: Iterable<string> = [], forbiddenUuids: Iterable<string> = [],
 ): Promise<Map<string, PrefabAssetSpec>> {
+    document = withCommonListReplacements(document, decisions);
     const resolved = resolveAutomaticMergeDecisions(document.roots, decisions);
     const references = collectPrefabReferences(document.roots, (node) => decisionForNode(node, resolved),
         settings.importHiddenLayers !== false);
@@ -2335,6 +2396,9 @@ export async function preflightPrefabReferences(
     }
     if (document.sourceNodeId && document.roots.length === 1) {
         const root = document.roots[0];
+        if (root.prefabPath && references.includes(root)) {
+            throw new Error('公共 List 预制体可替换界面内的节点。请保留作为输出 Prefab 的 Frame 根节点。');
+        }
         const name = decisionForNode(root, resolved).name || root.name || document.fileName;
         urls.add(`db://assets/${new AssetWriter(settings.prefabFolder).folder}/${sanitizeAssetName(name)}.prefab`);
         const sourceHash = figmaFrameSourceHash(document.fileKey, document.sourceNodeId);
@@ -2345,7 +2409,7 @@ export async function preflightPrefabReferences(
     }
     const prefabs = await resolvePrefabReferences(references, { projectPath: Editor.Project.path,
         forbiddenUrls: urls, forbiddenUuids: uuids, queryAsset: queryPrefabAsset, signal });
-    const scaled = references.filter((node) => !prefabUsesFigmaSize(prefabs.get(node.id)!.name));
+    const scaled = references.filter((node) => !node.prefabPath && !prefabUsesFigmaSize(prefabs.get(node.id)!.name));
     if (scaled.length) await resolvePrefabComponentScales(document, scaled, await client(signal));
     return prefabs;
 }
@@ -2354,25 +2418,30 @@ async function performImport(request: ImportRequest, operationOwner: string | nu
     document?: DocumentSession; preserveReviews?: boolean; silentReview?: boolean;
     prefabs?: ReadonlyMap<string, PrefabAssetSpec>;
 } = {}): Promise<SceneImportResult> {
-    const document = options.document ?? activeDocument;
-    if (!document) {
+    const sourceDocument = options.document ?? activeDocument;
+    if (!sourceDocument) {
         throw new Error('请先读取 Figma 文件。');
     }
     const importSettings = safeSettings(request.settings);
     const controller = beginOperation(operationOwner);
-    const trace = diagnosticStart('导入任务', { roots: document.roots.map((node) => ({ id: node.id, name: node.name })) });
+    const trace = diagnosticStart('导入任务', { roots: sourceDocument.roots.map((node) => ({ id: node.id, name: node.name })) });
     try {
         await saveSettings(importSettings);
         emitProgress({ phase: 'assets', value: 0, message: '分析并准备资源…' });
-        const decisions = decisionMap(request.overrides, document.tree);
+        const decisions = decisionMap(request.overrides, sourceDocument.tree);
+        const document = withCommonListReplacements(sourceDocument, decisions);
         const prefabs = options.prefabs ?? await preflightPrefabReferences(document, decisions, importSettings, controller.signal);
-        const reviewDocument = document;
+        const reviewDocument = sourceDocument;
         importReviews.invalidate(options.preserveReviews ? { preserveHistory: true } : undefined);
         const reviewRecorder = new ImportReviewRecorder();
         const builtAssets = await diagnosticTask('准备全部资源', undefined, () => buildAssets(document, decisions, importSettings, reviewRecorder));
         const { assets, warnings } = builtAssets;
-        for (const [id, asset] of prefabs) reviewRecorder.note('reused', document.nodeById.get(id)?.name ?? asset.name,
-            `prefab 文本参数引用现有 Prefab“${asset.name}”，${prefabUsesFigmaSize(asset.name) ? '按 Figma 调整宽高' : '按 Figma 实例相对母组件的倍率缩放'}，保留内部组件并跳过 Figma 子树`, asset.url);
+        for (const [id, asset] of prefabs) {
+            const node = document.nodeById.get(id);
+            const fit = node?.prefabPath || prefabUsesFigmaSize(asset.name);
+            reviewRecorder.note('reused', node?.name ?? asset.name,
+                `引用现有 Prefab“${asset.name}”，${fit ? '按 Figma 调整宽高' : '按 Figma 实例相对母组件的倍率缩放'}，保留内部组件并跳过 Figma 子树`, asset.url);
+        }
         if (controller.signal.aborted) throw new CancelledError();
         const attachReview = async (result: SceneImportResult) => {
             for (const warning of result.warnings ?? []) if (!warnings.includes(warning)) warnings.push(warning);

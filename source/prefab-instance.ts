@@ -1,6 +1,6 @@
 import { normalizeCocosUuid } from './roundtrip/uuid';
 
-export interface PrefabInstanceAttachment { assetUuid: string; instanceFileId: string }
+export interface PrefabInstanceAttachment { assetUuid: string; instanceFileId: string; direct?: true }
 
 const attachments = new WeakMap<object, PrefabInstanceAttachment>();
 
@@ -61,6 +61,37 @@ export function removeOwnedPrefabAttachment(carrier: any): void {
     attachments.delete(carrier);
 }
 
+/** Create and verify one direct native link without changing authored geometry. */
+export async function createLinkedPrefabInstance(parent: any, requested: { uuid: string }): Promise<any> {
+    const assetUuid = normalizeCocosUuid(requested.uuid);
+    for (let ancestor = parent; ancestor; ancestor = ancestor.parent) {
+        if (prefabAssetUuid(ancestor) === assetUuid) throw new Error('Prefab 不允许引用自身或祖先 Prefab。');
+    }
+    const facade = (globalThis as any).cce?.SceneFacadeManager;
+    if (typeof facade?.createNode !== 'function') throw new Error('Creator Prefab 实例创建 API 不可用。');
+    const beforeChildren = new Set(parent.children ?? []);
+    let uuid: unknown;
+    try {
+        uuid = await facade.createNode({ parent: parent.uuid, assetUuid: requested.uuid, type: 'cc.Prefab',
+            unlinkPrefab: false, snapshot: false, nameIncrease: false, autoAdaptToCreate: false });
+    } catch (error) {
+        for (const child of [...(parent.children ?? [])]) {
+            if (!beforeChildren.has(child) && nativePrefabIdentity(child)?.assetUuid === assetUuid) {
+                child.removeFromParent(); child.destroy();
+            }
+        }
+        throw error;
+    }
+    const instance = (parent.children ?? []).find((child: any) => child.uuid === uuid);
+    const identity = nativePrefabIdentity(instance);
+    if (typeof uuid !== 'string' || !identity || instance.parent !== parent || identity.assetUuid !== assetUuid || beforeChildren.has(instance)) {
+        // Only the returned, newly-created child is eligible for cleanup.
+        if (instance && !beforeChildren.has(instance)) { instance.removeFromParent(); instance.destroy(); }
+        throw new Error(`节点“${parent.name}”的 Prefab 实例未保留原生链接，已拒绝导入。`);
+    }
+    return instance;
+}
+
 /** Editor creation is required: cloning a node does not prove a persistent nested link. */
 export async function configurePrefabAttachment(carrier: any, requested: { uuid: string } | undefined,
     _scene: any): Promise<void> {
@@ -77,31 +108,8 @@ export async function configurePrefabAttachment(carrier: any, requested: { uuid:
     }
     const assetUuid = normalizeCocosUuid(requested.uuid);
     if (previous?.assetUuid === assetUuid) return;
-    for (let ancestor = carrier; ancestor; ancestor = ancestor.parent) {
-        if (prefabAssetUuid(ancestor) === assetUuid) throw new Error('Prefab 不允许引用自身或祖先 Prefab。');
-    }
-    const facade = (globalThis as any).cce?.SceneFacadeManager;
-    if (typeof facade?.createNode !== 'function') throw new Error('Creator Prefab 实例创建 API 不可用。');
-    const beforeChildren = new Set(carrier.children ?? []);
-    let uuid: unknown;
-    try {
-        uuid = await facade.createNode({ parent: carrier.uuid, assetUuid: requested.uuid, type: 'cc.Prefab',
-            unlinkPrefab: false, snapshot: false, nameIncrease: false, autoAdaptToCreate: false });
-    } catch (error) {
-        for (const child of [...(carrier.children ?? [])]) {
-            if (!beforeChildren.has(child) && nativePrefabIdentity(child)?.assetUuid === assetUuid) {
-                child.removeFromParent(); child.destroy();
-            }
-        }
-        throw error;
-    }
-    const instance = (carrier.children ?? []).find((child: any) => child.uuid === uuid);
-    const identity = nativePrefabIdentity(instance);
-    if (typeof uuid !== 'string' || !identity || instance.parent !== carrier || identity.assetUuid !== assetUuid || beforeChildren.has(instance)) {
-        // Only the returned, newly-created child is eligible for cleanup.
-        if (instance && !beforeChildren.has(instance)) { instance.removeFromParent(); instance.destroy(); }
-        throw new Error(`节点“${carrier.name}”的 Prefab 实例未保留原生链接，已拒绝导入。`);
-    }
+    const instance = await createLinkedPrefabInstance(carrier, requested);
+    const identity = nativePrefabIdentity(instance)!;
     // Keep the Prefab's authored size, scale, rotation and internal components.
     instance.setPosition(0, 0, 0);
     if (existing) { existing.active = false; existing.removeFromParent(); existing.destroy(); }

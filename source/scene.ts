@@ -21,8 +21,10 @@ import { captureReviewScene, registerSceneReview, reviewManagedComponentIds,
     prepareReviewRemoval, finishReviewRemoval, refreshReviewAfter } from './import-review-scene';
 import type { ReviewScene } from './import-review-model';
 import { planPrefabScale, type PrefabSourceGeometry } from './importer/prefab-scale';
-import { configurePrefabAttachment, isInsideNestedPrefab, nativePrefabIdentity,
+import { applyCommonListSpacing } from './importer/common-list-spacing';
+import { configurePrefabAttachment, createLinkedPrefabInstance, isInsideNestedPrefab, nativePrefabIdentity,
     ownedPrefabAttachment, rememberPrefabAttachment, removeOwnedPrefabAttachment } from './prefab-instance';
+import { normalizeCocosUuid } from './roundtrip/uuid';
 
 module.paths.push(join(Editor.App.path, 'node_modules'));
 
@@ -118,10 +120,18 @@ function prefabAssetUuid(node: any): string | undefined {
     return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
-function prefabFileIdIndex(root: any, expectedPrefabUuid?: string): Map<string, any> {
+function prefabFileIdIndex(root: any, expectedPrefabUuid?: string, directNodes?: ReadonlySet<any>): Map<string, any> {
     const result = new Map<string, any>();
     const componentFileIds = new Set<string>();
     walkNodes(root, (node) => {
+        if (directNodes?.has(node)) {
+            const identity = nativePrefabIdentity(node);
+            if (!identity || result.has(identity.instanceFileId) || isInsideNestedPrefab(node.parent, root)) {
+                throw new Error('公共 List 预制体的实例身份已失效或重复，已停止同步。');
+            }
+            result.set(identity.instanceFileId, node);
+            return;
+        }
         const prefabRoot = node?._prefab?.root;
         if (node !== root && prefabRoot && prefabRoot !== root) {
             return;
@@ -269,12 +279,14 @@ function removeMappedNodeTree(
     cc: any,
 ): number {
     let removed = 1;
-    removeOwnedPrefabAttachment(node);
-    for (const child of [...node.children]) {
-        if (staleUuids.has(child.uuid) || isGeneratedHelperNode(child, node, cc)) {
-            removed += removeMappedNodeTree(child, survivorParent, staleUuids, cc);
-        } else if (survivorParent) {
-            setParentKeepingWorld(child, survivorParent);
+    if (!nativePrefabIdentity(node)) {
+        removeOwnedPrefabAttachment(node);
+        for (const child of [...node.children]) {
+            if (staleUuids.has(child.uuid) || isGeneratedHelperNode(child, node, cc)) {
+                removed += removeMappedNodeTree(child, survivorParent, staleUuids, cc);
+            } else if (survivorParent) {
+                setParentKeepingWorld(child, survivorParent);
+            }
         }
     }
     node.active = false;
@@ -788,10 +800,10 @@ function setImportedContentSize(transform: any, width: number, height: number): 
     );
 }
 
-function configureGeometry(node: any, spec: SceneNodeSpec, scale: number, cc: any): any {
+function configureGeometry(node: any, spec: SceneNodeSpec, scale: number, cc: any, preserveAnchor = false): any {
     const { UITransform, Vec3 } = cc;
     const transform = node.getComponent(UITransform) ?? node.addComponent(UITransform);
-    transform.setAnchorPoint(0.5, 0.5);
+    if (!preserveAnchor) transform.setAnchorPoint(0.5, 0.5);
     const size = spec.intrinsicSize ?? spec.frame;
     setImportedContentSize(
         transform,
@@ -802,7 +814,17 @@ function configureGeometry(node: any, spec: SceneNodeSpec, scale: number, cc: an
     const position = spec.isRoot
         ? { x: 0, y: 0 }
         : relativeTransformPosition(spec, scale, parentTransform)
-            ?? framePosition(spec.frame, spec.parentFrame, scale, parentTransform, transform);
+            ?? framePosition(spec.frame, spec.parentFrame, scale, parentTransform);
+    if (preserveAnchor) {
+        // Geometry above places the Figma center. Convert it to the retained
+        // Prefab anchor in the parent coordinate system.
+        const anchor = transform.anchorPoint ?? { x: 0.5, y: 0.5 };
+        const x = transform.width * (anchor.x - 0.5) * (node.scale?.x ?? 1);
+        const y = transform.height * (anchor.y - 0.5) * (node.scale?.y ?? 1);
+        const radians = spec.rotation * Math.PI / 180;
+        position.x += x * Math.cos(radians) - y * Math.sin(radians);
+        position.y += x * Math.sin(radians) + y * Math.cos(radians);
+    }
     node.setPosition(new Vec3(position.x, position.y, node.position?.z ?? 0));
     node.setRotationFromEuler(0, 0, spec.rotation);
     node.active = spec.visible;
@@ -1593,8 +1615,9 @@ function removeStalePrefabNodes(
     previousHelperFileIds: Set<string>,
     previousComponentFileIds: Set<string>,
     retainedNodeFileIds: Set<string>,
+    directNodes: ReadonlySet<any>,
 ): void {
-    const index = prefabFileIdIndex(prefabRoot);
+    const index = prefabFileIdIndex(prefabRoot, undefined, directNodes);
     const stale = new Map<string, any>();
     for (const fileId of previousNodeFileIds) {
         if (fileId === nodePrefabFileId(prefabRoot) || retainedNodeFileIds.has(fileId)) {
@@ -1607,6 +1630,7 @@ function removeStalePrefabNodes(
     }
     const staleIds = new Set(stale.keys());
     for (const node of stale.values()) {
+        if (directNodes.has(node)) continue;
         for (const component of nodeComponents(node)) {
             const componentFileId = componentPrefabFileId(component);
             if (!componentFileId || !previousComponentFileIds.has(componentFileId)) {
@@ -1617,9 +1641,10 @@ function removeStalePrefabNodes(
         }
     }
     const salvageManualDescendants = (container: any, survivorParent: any) => {
+        if (directNodes.has(container)) return;
         removeOwnedPrefabAttachment(container);
         for (const child of [...container.children]) {
-            const childFileId = nodePrefabFileId(child);
+            const childFileId = directNodes.has(child) ? nativePrefabIdentity(child)?.instanceFileId : nodePrefabFileId(child);
             if (childFileId
                 && (previousNodeFileIds.has(childFileId) || previousHelperFileIds.has(childFileId))) {
                 salvageManualDescendants(child, survivorParent);
@@ -1659,6 +1684,7 @@ function capturePrefabSync(
     preexistingComponents: Set<any>,
     generatedClasses: any[],
     cc: any,
+    directNodes: ReadonlySet<any>,
 ): PrefabSceneSyncCapture {
     const previousComponents = new Set(previous.managedComponentFileIds);
     const previousHelpers = new Set(previous.managedHelperFileIds);
@@ -1678,6 +1704,14 @@ function capturePrefabSync(
         const node = findByUuid(prefabRoot, uuid);
         if (!node) {
             throw new Error(`Prefab 同步结果缺少 Figma 节点：${figmaId}`);
+        }
+        if (directNodes.has(node)) {
+            const direct = nativePrefabIdentity(node);
+            if (!direct) throw new Error('公共 List 预制体的原生链接已丢失，已停止同步。');
+            nodeFileIds[figmaId] = direct.instanceFileId;
+            managedNodes.add(direct.instanceFileId);
+            prefabInstances[direct.instanceFileId] = { ...direct, direct: true };
+            continue;
         }
         const fileId = ensureNodePrefabInfo(node, prefabRoot, cc);
         nodeFileIds[figmaId] = fileId;
@@ -1840,18 +1874,38 @@ export const methods = {
             throw new Error('当前没有打开的场景。');
         }
         const prefabContext = payload.prefabContext;
+        const directPrefabNodes = new Set<any>();
         let prefabRoot: any | null = null;
         if (prefabContext) {
+            if (payload.roots.some((root) => root.prefabFitToFrame && root.prefab)) {
+                throw new Error('公共 List 预制体可替换界面内的节点。请保留作为输出 Prefab 的 Frame 根节点。');
+            }
             const state = prefabEditingState(prefabContext.prefabUuid, prefabContext.rootFileId);
             if (!state.ready) {
                 throw new Error(`目标 Prefab 尚未安全打开：${state.reason ?? '未知原因'}`);
             }
             prefabRoot = (globalThis as any).cce.Scene.rootNode;
-            const fileIdIndex = prefabFileIdIndex(prefabRoot, prefabContext.prefabUuid);
+            const directRecords = new Map(Object.entries(prefabContext.prefabInstances ?? {})
+                .filter(([, attachment]) => attachment.direct === true));
+            if (directRecords.size) {
+                walkNodes(prefabRoot, (node) => {
+                    if (node === prefabRoot || isInsideNestedPrefab(node.parent, prefabRoot)) return;
+                    const identity = nativePrefabIdentity(node);
+                    const expected = identity && directRecords.get(identity.instanceFileId);
+                    if (expected && identity && normalizeCocosUuid(expected.assetUuid) === identity.assetUuid) {
+                        directPrefabNodes.add(node);
+                    }
+                });
+            }
+            const fileIdIndex = prefabFileIdIndex(prefabRoot, prefabContext.prefabUuid, directPrefabNodes);
             for (const [carrierId, attachment] of Object.entries(prefabContext.prefabInstances ?? {})) {
                 const carrier = fileIdIndex.get(carrierId);
                 if (!carrier) throw new Error('Prefab 实例所属的 Figma 节点已丢失，已停止同步。');
-                rememberPrefabAttachment(carrier, attachment);
+                if (attachment.direct) {
+                    if (!directPrefabNodes.has(carrier)) throw new Error('公共 List 预制体的原生链接已丢失，已停止同步。');
+                } else {
+                    rememberPrefabAttachment(carrier, attachment);
+                }
             }
             const existingMap: Record<string, string> = {
                 __root__: prefabRoot.uuid,
@@ -1901,6 +1955,7 @@ export const methods = {
         const totalNodes = Math.max(1, countSpecs(roots));
         let completedNodes = 0;
         const prefabGeometry = new Map<string, Promise<PrefabSourceGeometry>>();
+        const commonListSources = new Map<string, Promise<any>>();
         const prefabWarnings = new Set<string>();
         const previousManagedComponents = new Set(prefabContext?.managedComponentFileIds ?? []);
         const previousManagedHelpers = new Set(prefabContext?.managedHelperFileIds ?? []);
@@ -1970,7 +2025,7 @@ export const methods = {
             );
             importRoot.setPosition(0, 0, 0);
             nodeMap.__root__ = importRoot.uuid;
-        } else if (!importRoot) {
+        } else if (!importRoot && !(roots[0].prefabFitToFrame && roots[0].prefab)) {
             importRoot = new Node(cleanName(roots[0].name));
             parent.addChild(importRoot);
         }
@@ -1980,11 +2035,12 @@ export const methods = {
         // those IDs still point at the same old UUID. Claim each reusable node
         // once per build so a child can never reuse (and reparent) its parent.
         const claimedNodeUuids = new Set<string>();
+        const replacedSceneNodes = new Set<any>();
         const build = async (
             spec: SceneNodeSpec,
             nodeParent: any,
             providedNode?: any,
-        ): Promise<void> => {
+        ): Promise<any> => {
             logMaskDecision(spec);
             let node = providedNode ?? null;
             if (!node && payload.updateExisting) {
@@ -1998,6 +2054,64 @@ export const methods = {
                 }
             }
             if (node && claimedNodeUuids.has(node.uuid)) {
+                node = null;
+            }
+            const previousDirect = node && (prefabContext ? directPrefabNodes.has(node) : Boolean(nativePrefabIdentity(node)));
+            const previousSiblingIndex = node?.parent === nodeParent ? nodeParent.children.indexOf(node) : -1;
+            if (spec.prefabFitToFrame && spec.prefab) {
+                const identity = previousDirect ? nativePrefabIdentity(node) : undefined;
+                const reusable = identity?.assetUuid === normalizeCocosUuid(spec.prefab.uuid) && Boolean(node.getComponent(UITransform));
+                if (node && !previousDirect && !prefabContext
+                    && nodeComponents(node).some((component) => ![UITransform, ...generatedClasses].includes(component.constructor))) {
+                    throw new Error(`待替换的节点“${node.name}”含有手工组件，已停止导入公共 List。`);
+                }
+                const instance = reusable ? node : await createLinkedPrefabInstance(nodeParent, spec.prefab);
+                try {
+                    if (!instance.getComponent(UITransform)) {
+                        throw new Error('公共 List 预制体根节点缺少 UITransform，无法设置宽高。');
+                    }
+                    instance.parent = nodeParent;
+                    instance.name = cleanName(spec.name);
+                    configureGeometry(instance, spec, payload.scale, cc, true);
+                    if (!reusable && previousSiblingIndex >= 0) instance.setSiblingIndex(previousSiblingIndex);
+                    if (spec.opacity >= 0.999 && instance.getComponent(UIOpacity)) {
+                        instance.getComponent(UIOpacity).opacity = 255;
+                    } else {
+                        configureOpacity(instance, spec, cc);
+                    }
+                    if (!nativePrefabIdentity(instance)) throw new Error('公共 List 预制体移位后丢失了原生链接。');
+                } catch (error) {
+                    if (!reusable) removeMappedNodeTree(instance, nodeParent, new Set(), cc);
+                    throw error;
+                }
+                const prefab = spec.prefab;
+                const readSource = reusable ? () => {
+                    let source = commonListSources.get(prefab.uuid);
+                    if (!source) {
+                        source = loadAsset(cc.assetManager, prefab.uuid).then((asset) => asset?.data);
+                        commonListSources.set(prefab.uuid, source);
+                    }
+                    return source;
+                } : undefined;
+                try {
+                    await applyCommonListSpacing(instance, prefab.url, spec.commonListSpacing, cc, readSource, { persist: true });
+                } catch (error) {
+                    const reason = error instanceof Error ? error.message : String(error);
+                    prefabWarnings.add(`公共 List“${spec.name}”无法同步间距：${reason}`);
+                }
+                if (node && node !== instance && !prefabContext) replacedSceneNodes.add(node);
+                directPrefabNodes.add(instance);
+                claimedNodeUuids.add(instance.uuid);
+                for (const figmaId of figmaIdsForSpec(spec)) nodeMap[figmaId] = instance.uuid;
+                if (reusable) updated += 1;
+                else created += 1;
+                completedNodes += 1;
+                emitSceneProgress(payload, completedNodes / totalNodes,
+                    `构建节点 ${completedNodes}/${totalNodes} · ${spec.name}`);
+                return instance;
+            }
+            if (previousDirect) {
+                if (!prefabContext) replacedSceneNodes.add(node);
                 node = null;
             }
             const existed = Boolean(node);
@@ -2060,6 +2174,7 @@ export const methods = {
             if (!(prefabContext && node === prefabRoot)) {
                 node.parent = nodeParent;
             }
+            if (previousDirect && previousSiblingIndex >= 0) node.setSiblingIndex(previousSiblingIndex);
             node.name = cleanName(spec.name);
             for (const figmaId of figmaIdsForSpec(spec)) {
                 nodeMap[figmaId] = node.uuid;
@@ -2073,11 +2188,10 @@ export const methods = {
                 const size = spec.intrinsicSize ?? spec.frame;
                 const targetSize = { width: Math.max(0, size.width * payload.scale),
                     height: Math.max(0, size.height * payload.scale) };
-                // Resize only this explicit reference when its Prefab name starts with Popup.
                 if (prefabUsesFigmaSize(spec.prefab.name)) {
-                    const popupTransform = instance.getComponent(UITransform);
-                    if (!popupTransform) throw new Error('Popup Prefab 根节点缺少 UITransform，无法设置宽高。');
-                    setImportedContentSize(popupTransform, targetSize.width, targetSize.height);
+                    const fittedTransform = instance.getComponent(UITransform);
+                    if (!fittedTransform) throw new Error('需要适配宽高的 Prefab 根节点缺少 UITransform，无法设置宽高。');
+                    setImportedContentSize(fittedTransform, targetSize.width, targetSize.height);
                 } else if (!spec.prefabScale) {
                     prefabWarnings.add(`Prefab“${spec.prefab.name}”（${spec.name}）：${spec.prefabScaleWarning ?? '缺少 Figma 母组件缩放基准'}，保留当前 Scale。`);
                 } else {
@@ -2115,7 +2229,7 @@ export const methods = {
                 completedNodes += 1;
                 emitSceneProgress(payload, completedNodes / totalNodes,
                     `构建节点 ${completedNodes}/${totalNodes} · ${spec.name}`);
-                return;
+                return node;
             }
             if (ownedPrefabAttachment(node)) await configurePrefabAttachment(node, undefined, scene);
 
@@ -2253,11 +2367,13 @@ export const methods = {
                 completedNodes / totalNodes,
                 `构建节点 ${completedNodes}/${totalNodes} · ${spec.name}`,
             );
+            return node;
         };
 
         try {
             for (const root of roots) {
-                await build(root, directRoot ? parent : importRoot, directRoot ? importRoot : undefined);
+                const built = await build(root, directRoot ? parent : importRoot, directRoot ? importRoot : undefined);
+                if (directRoot) importRoot = built;
             }
             if (payload.updateExisting && !prefabContext) {
                 removeCollapsedMappedDescendants(
@@ -2295,10 +2411,15 @@ export const methods = {
                 );
             }
             if (!prefabContext) {
+                for (const stale of replacedSceneNodes) {
+                    if (stale.parent && !retainedUuids.has(stale.uuid)) {
+                        removeMappedNodeTree(stale, stale.parent, staleTransitionUuids, cc);
+                    }
+                }
                 for (const uuid of staleTransitionUuids) {
                     const stale = findByUuid(importRoot, uuid);
-                    if (!stale || !ownedPrefabAttachment(stale) || !stale.parent) continue;
-                    if (nodeComponents(stale).some((component) =>
+                    if (!stale || (!nativePrefabIdentity(stale) && !ownedPrefabAttachment(stale)) || !stale.parent) continue;
+                    if (!nativePrefabIdentity(stale) && nodeComponents(stale).some((component) =>
                         ![UITransform, ...generatedClasses].includes(component.constructor))) {
                         throw new Error(`待删除的 Prefab 容器“${stale.name}”含有手工组件，已停止同步。`);
                     }
@@ -2307,7 +2428,7 @@ export const methods = {
                 mergePreservedMappings(importRoot, payload.existingMap, nodeMap);
             }
         } catch (error) {
-            if (!reusedImportRoot) {
+            if (!reusedImportRoot && importRoot) {
                 salvageExistingMappedNodes(
                     importRoot,
                     parent,
@@ -2329,7 +2450,13 @@ export const methods = {
                 if (!node) {
                     throw new Error(`无法定位导入后的节点：${figmaId}`);
                 }
-                retainedNodeFileIds.add(ensureNodePrefabInfo(node, importRoot, cc));
+                if (directPrefabNodes.has(node)) {
+                    const identity = nativePrefabIdentity(node);
+                    if (!identity) throw new Error('公共 List 预制体的原生链接已丢失，已停止同步。');
+                    retainedNodeFileIds.add(identity.instanceFileId);
+                } else {
+                    retainedNodeFileIds.add(ensureNodePrefabInfo(node, importRoot, cc));
+                }
             }
             removeStalePrefabNodes(
                 importRoot,
@@ -2337,6 +2464,7 @@ export const methods = {
                 previousManagedHelpers,
                 previousManagedComponents,
                 retainedNodeFileIds,
+                directPrefabNodes,
             );
             refreshPrefabLayouts(roots, importRoot, nodeMap, payload.scale, cc);
             prefabSync = capturePrefabSync(
@@ -2347,6 +2475,7 @@ export const methods = {
                 preexistingPrefabComponents,
                 [UITransform, ...generatedClasses],
                 cc,
+                directPrefabNodes,
             );
             if (nodePrefabFileId(importRoot) !== prefabContext.rootFileId) {
                 throw new Error('Prefab 根节点 fileId 在同步过程中发生变化，已拒绝保存。');

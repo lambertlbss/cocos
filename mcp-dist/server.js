@@ -30514,6 +30514,18 @@ function errorToolResult(error48) {
   };
 }
 
+// source/common-list.ts
+var COMMON_PREFAB_ROOT = "db://assets/bundles/prefabs/common/";
+var COMMON_LIST_PREFABS = [
+  { name: "CommonCustomList", url: `${COMMON_PREFAB_ROOT}CommonCustomList.prefab` },
+  { name: "CommonCustomListEx", url: `${COMMON_PREFAB_ROOT}CommonCustomListEx.prefab` },
+  { name: "CommonListViewGrid", url: `${COMMON_PREFAB_ROOT}CommonListViewGrid.prefab` },
+  { name: "CommonListAdapter", url: `${COMMON_PREFAB_ROOT}scrollAdapter/CommonListAdapter.prefab` },
+  { name: "CommonListAdapter2", url: `${COMMON_PREFAB_ROOT}scrollAdapter/CommonListAdapter2.prefab` },
+  { name: "PopupSelectRewardList", url: `${COMMON_PREFAB_ROOT}popup/PopupSelectRewardList.prefab` },
+  { name: "PopupItemInfoList", url: `${COMMON_PREFAB_ROOT}popup/PopupItemInfoList.prefab` }
+];
+
 // mcp/src/schemas.ts
 var ImportActionSchema = external_exports3.enum(["ignore", "generate", "render", "transform"]);
 var NodeKindSchema = external_exports3.enum([
@@ -30524,8 +30536,10 @@ var NodeKindSchema = external_exports3.enum([
   "richText",
   "button",
   "scrollView",
-  "layout"
+  "layout",
+  "commonList"
 ]);
+var CommonListPrefabSchema = external_exports3.enum(COMMON_LIST_PREFABS.map((prefab) => prefab.url)).describe("CommonList 目录中的精确 Prefab URL；未提供 action 时默认选择 generate，明确的 action 优先。仅 generate+commonList 启用引用，render/transform/ignore 保留记忆选择但不引用。");
 var DocumentSessionIdSchema = external_exports3.string().trim().min(1).max(256).describe("由 figma_importer_fetch_document 返回的文档会话 ID。");
 var NodeIdSchema = external_exports3.string().trim().min(1).max(256).describe("Figma nodeId，例如 410:5000。");
 var OperationIdSchema = external_exports3.string().trim().min(8).max(128).regex(/^[A-Za-z0-9._:-]+$/).describe("本次导入的客户端唯一 ID；超时重试必须复用同一个值。");
@@ -30553,7 +30567,7 @@ var ListNodesInputSchema = external_exports3.object({
   search: external_exports3.string().trim().max(256).optional().describe("按 Figma 名、Cocos 名或节点路径搜索。"),
   types: external_exports3.array(external_exports3.string().trim().min(1).max(64)).max(100).optional().describe("可选 Figma 节点类型过滤。"),
   actions: external_exports3.array(ImportActionSchema).max(4).optional(),
-  kinds: external_exports3.array(NodeKindSchema).max(8).optional(),
+  kinds: external_exports3.array(NodeKindSchema).max(9).optional(),
   warningOnly: external_exports3.boolean().default(false),
   depth: external_exports3.number().int().min(0).max(32).default(8),
   limit: external_exports3.number().int().min(1).max(200).default(50),
@@ -30581,10 +30595,11 @@ var UpdateNodeItemSchema = external_exports3.object({
   action: ImportActionSchema.optional(),
   kind: NodeKindSchema.optional(),
   nineSlice: external_exports3.boolean().optional(),
+  commonListPrefab: CommonListPrefabSchema.optional(),
   name: external_exports3.string().trim().min(1).max(256).nullable().optional()
 }).strict().refine(
-  (value) => value.action !== void 0 || value.kind !== void 0 || value.nineSlice !== void 0 || value.name !== void 0,
-  "每个 updates 项至少需要包含 action、kind、nineSlice 或 name。"
+  (value) => value.action !== void 0 || value.kind !== void 0 || value.nineSlice !== void 0 || value.commonListPrefab !== void 0 || value.name !== void 0,
+  "每个 updates 项至少需要包含 action、kind、nineSlice、commonListPrefab 或 name。"
 );
 var UpdateNodesInputSchema = external_exports3.object({
   documentSessionId: DocumentSessionIdSchema,
@@ -30666,6 +30681,7 @@ var ListedNodeSchema = external_exports3.object({
   preferredAction: ImportActionSchema,
   action: ImportActionSchema,
   kind: NodeKindSchema,
+  commonListPrefab: CommonListPrefabSchema.optional(),
   nineSlice: external_exports3.boolean(),
   explicit: external_exports3.boolean(),
   suppressed: external_exports3.boolean(),
@@ -30692,7 +30708,8 @@ var ImportOverrideOutputSchema = external_exports3.object({
   kind: NodeKindSchema,
   nineSlice: external_exports3.boolean(),
   explicit: external_exports3.boolean().optional(),
-  name: external_exports3.string().optional()
+  name: external_exports3.string().optional(),
+  commonListPrefab: CommonListPrefabSchema.optional()
 });
 var UpdateNodesOutputSchema = external_exports3.object({
   updated: external_exports3.array(ImportOverrideOutputSchema)
@@ -30860,7 +30877,7 @@ function registerFigmaImporterTools(server, bridge) {
 
 // mcp/src/server.ts
 var MCP_SERVER_NAME = "figma-importer-cocos-mcp-server";
-var MCP_SERVER_VERSION = "1.0.67";
+var MCP_SERVER_VERSION = "1.0.74";
 function createBridgeClient(options = {}) {
   return new McpBridgeClient(options);
 }

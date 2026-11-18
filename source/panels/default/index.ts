@@ -11,7 +11,9 @@ import { normalizeImportAction } from '../../import-actions';
 import { sanitizeNodeName } from '../../node-name';
 import { normalizeFigmaSliceDecision } from '../../figma/import-planner';
 import { hiddenLayerIds } from '../../import-visibility';
+import { COMMON_LIST_PREFABS, commonListPrefabForUrl } from '../../common-list';
 import {
+    applyCommonListPreview,
     actionOptionsForNode,
     defaultNineSliceIds,
     effectiveKindForNode,
@@ -74,6 +76,8 @@ interface PanelState {
     preferredActions: Map<string, ImportAction>;
     actions: Map<string, ImportAction>;
     kinds: Map<string, NodeKind>;
+    commonListPrefabs: Map<string, string>;
+    renderKinds: Map<string, NodeKind>;
     patches: Set<string>;
     explicitIds: Set<string>;
     names: Map<string, string>;
@@ -98,7 +102,7 @@ let importButtonResetTimer: ReturnType<typeof setTimeout> | null = null;
 let nodeOverrideSaveTask: Promise<void> = Promise.resolve();
 let roundtripPreviewToken: string | undefined;
 let roundtripPairToken: string | undefined;
-type FrameEditorState = Pick<PanelState, 'document' | 'preferredActions' | 'actions' | 'kinds' | 'patches' | 'explicitIds' | 'names' | 'renamedIds' | 'defaults' | 'collapsed' | 'suppressed' | 'selectedId' | 'search'> & { treeScroll: number; preset?: string };
+type FrameEditorState = Pick<PanelState, 'document' | 'preferredActions' | 'actions' | 'kinds' | 'commonListPrefabs' | 'renderKinds' | 'patches' | 'explicitIds' | 'names' | 'renamedIds' | 'defaults' | 'collapsed' | 'suppressed' | 'selectedId' | 'search'> & { treeScroll: number; preset?: string };
 interface FrameEditorItem { item: BatchFrameItem; editor?: FrameEditorState; configured: boolean }
 let batchItems: FrameEditorItem[] = [];
 let activeBatchId: string | undefined;
@@ -130,6 +134,8 @@ const state: PanelState = {
     preferredActions: new Map(),
     actions: new Map(),
     kinds: new Map(),
+    commonListPrefabs: new Map(),
+    renderKinds: new Map(),
     patches: new Set(),
     explicitIds: new Set(),
     names: new Map(),
@@ -156,6 +162,7 @@ function editorSnapshot(): FrameEditorState {
         document: state.document,
         preferredActions: new Map(state.preferredActions), actions: new Map(state.actions),
         kinds: new Map(state.kinds), patches: new Set(state.patches), explicitIds: new Set(state.explicitIds),
+        commonListPrefabs: new Map(state.commonListPrefabs), renderKinds: new Map(state.renderKinds),
         names: new Map(state.names), renamedIds: new Set(state.renamedIds), defaults: new Map(state.defaults),
         collapsed: new Set(state.collapsed), suppressed: new Set(state.suppressed),
         selectedId: state.selectedId, search: state.search, treeScroll: element('#tree').scrollTop,
@@ -166,6 +173,7 @@ function editorSnapshot(): FrameEditorState {
 function initialFrameEditor(document: DocumentDto): FrameEditorState {
     const editor: FrameEditorState = {
         document, preferredActions: new Map(), actions: new Map(), kinds: new Map(),
+        commonListPrefabs: new Map(), renderKinds: new Map(),
         patches: defaultNineSliceIds(document.tree), explicitIds: new Set(), names: new Map(), renamedIds: new Set(),
         defaults: new Map(), collapsed: new Set(), suppressed: new Set(), selectedId: document.tree[0]?.id,
         search: '', treeScroll: 0, preset: 'smart',
@@ -174,18 +182,25 @@ function initialFrameEditor(document: DocumentDto): FrameEditorState {
         const action = smartActionForNode(node);
         editor.preferredActions.set(node.id, action); editor.kinds.set(node.id, node.kind);
         editor.defaults.set(node.id, { action, kind: node.kind }); editor.names.set(node.id, node.name);
+        if (commonListPrefabForUrl(node.commonListPrefab)) editor.commonListPrefabs.set(node.id, node.commonListPrefab!);
     }
     for (const override of document.nodeOverrides ?? []) {
         const node = findNode(override.id, document.tree); if (!node) continue;
         const name = sanitizeNodeName(override.name);
         if (name && name !== node.name) { editor.names.set(node.id, name); editor.renamedIds.add(node.id); }
         if (override.explicit) {
-            editor.preferredActions.set(node.id, safeAction(node, override.action)); editor.kinds.set(node.id, override.kind);
+            const commonList = commonListPrefabForUrl(override.commonListPrefab);
+            if (commonList) editor.commonListPrefabs.set(node.id, commonList.url);
+            editor.preferredActions.set(node.id, safeAction(node, override.action, override.kind === 'commonList' && Boolean(commonList)));
+            editor.kinds.set(node.id, commonList && override.action !== 'generate' ? 'commonList' : override.kind);
+            if (override.action === 'render') editor.renderKinds.set(node.id, override.kind === 'button' ? 'button' : 'sprite');
             if (node.patchCandidate) editor.patches.add(node.id); else editor.patches.delete(node.id);
             editor.explicitIds.add(node.id); editor.preset = undefined;
         }
     }
-    const effective = resolveEffectiveActions(document.tree, editor.preferredActions, editor.patches, editor.explicitIds, editor.renamedIds,
+    const preview = commonListPreview(editor);
+    editor.patches = defaultNineSliceIds(preview.tree);
+    const effective = resolveEffectiveActions(preview.tree, preview.preferredActions, editor.patches, editor.explicitIds, editor.renamedIds,
         state.settings.importHiddenLayers !== false);
     editor.actions = effective.actions; editor.suppressed = effective.suppressed;
     return editor;
@@ -598,7 +613,8 @@ function renderFontMap(): void {
     }
 }
 
-function safeAction(node: TreeNodeDto, action: unknown): ImportAction {
+function safeAction(node: TreeNodeDto, action: unknown, commonList = false): ImportAction {
+    if (commonList && normalizeImportAction(action) === 'generate') return 'generate';
     return normalizeFigmaSliceDecision({ action: normalizeImportAction(action), kind: node.kind, nineSlice: false }, node.patchCandidate).action;
 }
 
@@ -607,6 +623,8 @@ function initializeDocument(document: DocumentDto, navigate = true): void {
     state.preferredActions.clear();
     state.actions.clear();
     state.kinds.clear();
+    state.commonListPrefabs.clear();
+    state.renderKinds.clear();
     state.patches.clear();
     state.explicitIds.clear();
     state.names.clear();
@@ -622,6 +640,7 @@ function initializeDocument(document: DocumentDto, navigate = true): void {
         state.kinds.set(node.id, node.kind);
         state.defaults.set(node.id, { action, kind: node.kind });
         state.names.set(node.id, node.name);
+        if (commonListPrefabForUrl(node.commonListPrefab)) state.commonListPrefabs.set(node.id, node.commonListPrefab!);
     }
     state.patches = defaultNineSliceIds(document.tree);
     for (const override of document.nodeOverrides ?? []) {
@@ -635,8 +654,11 @@ function initializeDocument(document: DocumentDto, navigate = true): void {
             state.renamedIds.add(node.id);
         }
         if (override.explicit === true) {
-            state.preferredActions.set(node.id, safeAction(node, override.action));
-            state.kinds.set(node.id, override.kind);
+            const commonList = commonListPrefabForUrl(override.commonListPrefab);
+            if (commonList) state.commonListPrefabs.set(node.id, commonList.url);
+            state.kinds.set(node.id, commonList && override.action !== 'generate' ? 'commonList' : override.kind);
+            state.preferredActions.set(node.id, safeAction(node, override.action, override.kind === 'commonList' && Boolean(commonList)));
+            if (override.action === 'render') state.renderKinds.set(node.id, override.kind === 'button' ? 'button' : 'sprite');
             if (node.patchCandidate) {
                 state.patches.add(node.id);
             } else {
@@ -762,7 +784,9 @@ function setBusy(value: boolean): void {
         || !state.runtimeCompatible;
     element('#cancel-import').classList.toggle('is-hidden', !value);
     workflow?.render();
-    if (!value) renderNodeProperties();
+    root().querySelectorAll<HTMLInputElement | HTMLSelectElement>(
+        '[data-name-for], [data-action-for], [data-kind-for], [data-common-list-for]',
+    ).forEach((control) => { control.disabled = value; });
 }
 
 function resetRoundtripTokens(): void {
@@ -900,11 +924,57 @@ function descendants(node: TreeNodeDto): TreeNodeDto[] {
     return node.children.flatMap((child) => [child, ...descendants(child)]);
 }
 
+type NodeEditorState = Pick<PanelState, 'document' | 'preferredActions' | 'actions' | 'kinds' | 'commonListPrefabs' | 'renderKinds'
+    | 'patches' | 'explicitIds' | 'names' | 'renamedIds' | 'defaults'>;
+
+function commonListPreview(editor: NodeEditorState = state) {
+    const selections = new Map([...editor.commonListPrefabs].filter(([id, url]) =>
+        editor.kinds.get(id) === 'commonList' && Boolean(commonListPrefabForUrl(url))));
+    return applyCommonListPreview(editor.document?.tree ?? [], editor.preferredActions, selections, editor.explicitIds);
+}
+
+function missingCommonList(editor: NodeEditorState): TreeNodeDto | undefined {
+    return flatten(editor.document?.tree ?? []).find((node) => editor.kinds.get(node.id) === 'commonList'
+        && editor.actions.get(node.id) === 'generate' && !commonListPrefabForUrl(editor.commonListPrefabs.get(node.id)));
+}
+
+function commonListValidationError(): string | undefined {
+    if (batchItems.length) {
+        for (const entry of selectedFrames()) {
+            const editor = entry.item.id === activeBatchId ? state : entry.editor ?? initialFrameEditor(entry.item.document);
+            const missing = missingCommonList(editor);
+            if (missing) return `请为“${frameName(entry)} / ${editor.names.get(missing.id) ?? missing.name}”选择公共 List 预制体。`;
+        }
+    } else {
+        const missing = missingCommonList(state);
+        if (missing) return `请为“${effectiveNodeName(missing)}”选择公共 List 预制体。`;
+    }
+    return undefined;
+}
+
+function nodeOverride(node: TreeNodeDto, editor: NodeEditorState, effective: boolean): ImportOverride {
+    const action = (effective ? editor.actions : editor.preferredActions).get(node.id) ?? smartActionForNode(node);
+    const generatedKind = editor.kinds.get(node.id) ?? node.kind;
+    const commonList = generatedKind === 'commonList' ? commonListPrefabForUrl(editor.commonListPrefabs.get(node.id)) : undefined;
+    const activeList = action === 'generate' && Boolean(commonList);
+    const kind = action === 'render' ? editor.renderKinds.get(node.id) ?? (generatedKind === 'button' ? 'button' : 'sprite')
+        : generatedKind;
+    const value: ImportOverride = {
+        id: node.id, action,
+        kind: kind === 'commonList' && !commonList ? editor.defaults.get(node.id)?.kind ?? node.kind : kind,
+        nineSlice: activeList ? false : editor.patches.has(node.id), explicit: editor.explicitIds.has(node.id),
+        ...(commonList ? { commonListPrefab: commonList.url } : {}),
+        ...(editor.renamedIds.has(node.id) ? { name: editor.names.get(node.id) ?? node.name } : {}),
+    };
+    return normalizeFigmaSliceDecision(value, activeList ? false : node.patchCandidate);
+}
+
 function reconcileActions(): void {
-    state.patches = defaultNineSliceIds(state.document?.tree ?? []);
+    const preview = commonListPreview();
+    state.patches = defaultNineSliceIds(preview.tree);
     const effective = resolveEffectiveActions(
-        state.document?.tree ?? [],
-        state.preferredActions,
+        preview.tree,
+        preview.preferredActions,
         state.patches,
         state.explicitIds,
         state.renamedIds,
@@ -919,7 +989,9 @@ function reconcileBatchVisibility(): void {
     for (const entry of batchItems) {
         if (!entry.editor?.document) continue;
         const editor = entry.editor;
-        const effective = resolveEffectiveActions(editor.document!.tree, editor.preferredActions,
+        const preview = commonListPreview(editor);
+        editor.patches = defaultNineSliceIds(preview.tree);
+        const effective = resolveEffectiveActions(preview.tree, preview.preferredActions,
             editor.patches, editor.explicitIds, editor.renamedIds, state.settings.importHiddenLayers !== false);
         editor.actions = effective.actions;
         editor.suppressed = effective.suppressed;
@@ -941,7 +1013,8 @@ async function setImportHiddenLayers(enabled: boolean): Promise<void> {
 }
 
 function setAction(node: TreeNodeDto, action: ImportAction): void {
-    state.preferredActions.set(node.id, safeAction(node, action));
+    state.preferredActions.set(node.id, safeAction(node, action, state.kinds.get(node.id) === 'commonList'
+        && Boolean(commonListPrefabForUrl(state.commonListPrefabs.get(node.id)))));
     reconcileActions();
 }
 
@@ -955,21 +1028,11 @@ function explicitOverrides(): ImportOverride[] {
     }
     return flatten(state.document.tree)
         .filter((node) => state.explicitIds.has(node.id) || state.renamedIds.has(node.id))
-        .map((node) => {
-            const renamed = state.renamedIds.has(node.id);
-            return normalizeFigmaSliceDecision({
-                id: node.id,
-                action: state.preferredActions.get(node.id) ?? smartActionForNode(node),
-                kind: state.kinds.get(node.id) ?? node.kind,
-                nineSlice: state.patches.has(node.id),
-                explicit: state.explicitIds.has(node.id),
-                ...(renamed ? { name: effectiveNodeName(node) } : {}),
-            }, node.patchCandidate);
-        });
+        .map((node) => nodeOverride(node, state, false));
 }
 
 function persistNodeOverrides(): void {
-    if (!state.document) {
+    if (!state.document || missingCommonList(state)) {
         return;
     }
     const fileKey = state.document.fileKey;
@@ -1100,7 +1163,7 @@ function appendTreeNode(container: HTMLElement, node: TreeNodeDto, depth: number
 function renderNodeProperties(): void {
     const container = element('#node-properties');
     container.replaceChildren();
-    const node = state.selectedId ? findNode(state.selectedId) : undefined;
+    const node = state.selectedId ? findNode(state.selectedId, commonListPreview().tree) : undefined;
     if (!node) {
         const empty = document.createElement('p');
         empty.className = 'inspector-empty';
@@ -1141,7 +1204,9 @@ function renderNodeProperties(): void {
     action.disabled = state.busy;
     field('导入方式', action);
 
-    const selectedKind = state.kinds.get(node.id) ?? node.kind;
+    const generatedKind = state.kinds.get(node.id) ?? node.kind;
+    const selectedKind = selectedAction === 'render'
+        ? state.renderKinds.get(node.id) ?? (generatedKind === 'button' ? 'button' : 'sprite') : generatedKind;
     const effectiveKind = effectiveKindForNode(
         node,
         selectedKind,
@@ -1158,6 +1223,16 @@ function renderNodeProperties(): void {
     kind.dataset.kindFor = node.id;
     kind.disabled = state.busy;
     field('节点类型', kind);
+
+    if (selectedAction === 'generate' && selectedKind === 'commonList') {
+        const selected = commonListPrefabForUrl(state.commonListPrefabs.get(node.id));
+        const commonList = makeSelect('common-list-select', selected?.url ?? '',
+            [['', '请选择公共 List 预制体'], ...COMMON_LIST_PREFABS.map((prefab): [string, string] => [prefab.url, prefab.name])],
+            `${displayName} 公共 List 预制体`);
+        commonList.dataset.commonListFor = node.id;
+        commonList.disabled = state.busy;
+        field('公共 List 预制体', commonList);
+    }
 
     const patch = document.createElement('label');
     patch.className = 'toggle-row patch-toggle';
@@ -1179,7 +1254,9 @@ function renderNodeProperties(): void {
     const note = document.createElement('div');
     note.className = 'node-inspector-note';
     const hiddenIgnored = hiddenLayerIds(state.document?.tree ?? [], state.settings.importHiddenLayers !== false).has(node.id);
-    for (const text of [hiddenIgnored ? '隐藏图层 · 本次忽略（含其子树）；开启“导入隐藏图层”可恢复原策略' : undefined,
+    for (const text of [selectedAction === 'generate' && selectedKind === 'commonList' && !commonListPrefabForUrl(state.commonListPrefabs.get(node.id))
+        ? '请选择具体的公共 List 预制体后再导入；选择前沿用原节点策略。' : undefined,
+        hiddenIgnored ? '隐藏图层 · 本次忽略（含其子树）；开启“导入隐藏图层”可恢复原策略' : undefined,
         summary.strategy, `Figma 原名：${node.name}`, summary.warning]) {
         if (!text) continue;
         const paragraph = document.createElement('p');
@@ -1190,7 +1267,7 @@ function renderNodeProperties(): void {
     container.appendChild(note);
 }
 
-function renderTree(resetScroll = false): void {
+function renderTree(resetScroll = false, updateInspector = true): void {
     const tree = element('#tree');
     rerenderPreservingScroll(tree, () => {
         tree.replaceChildren();
@@ -1208,9 +1285,9 @@ function renderTree(resetScroll = false): void {
             tree.appendChild(empty);
             return;
         }
-        state.document.tree.forEach((node) => appendTreeNode(tree, node, 0));
+        commonListPreview().tree.forEach((node) => appendTreeNode(tree, node, 0));
     }, resetScroll);
-    renderNodeProperties();
+    if (updateInspector) renderNodeProperties();
 }
 
 function updateSummary(): void {
@@ -1224,7 +1301,8 @@ function updateSummary(): void {
     element<HTMLButtonElement>('#import-button').disabled = state.busy
         || !state.document
         || !selected.length
-        || !state.runtimeCompatible;
+        || !state.runtimeCompatible
+        || Boolean(commonListValidationError());
     workflow?.render();
 }
 
@@ -1319,18 +1397,13 @@ async function importToScene(): Promise<void> {
     }
     state.settings = settings;
     reconcileBatchVisibility();
+    const validationError = commonListValidationError();
+    if (validationError) { workflow?.fail(validationError); showToast(validationError, true); return; }
     if (batchItems.length) {
         await importBatchFrames(settings);
         return;
     }
-    const overrides: ImportOverride[] = flatten(state.document.tree).map((node) => normalizeFigmaSliceDecision({
-        id: node.id,
-        action: state.actions.get(node.id) ?? node.action,
-        kind: state.kinds.get(node.id) ?? node.kind,
-        nineSlice: state.patches.has(node.id),
-        explicit: state.explicitIds.has(node.id),
-        ...(state.renamedIds.has(node.id) ? { name: effectiveNodeName(node) } : {}),
-    }, node.patchCandidate));
+    const overrides = flatten(commonListPreview().tree).map((node) => nodeOverride(node, state, true));
     workflow?.begin('import');
     setBusy(true);
     updateProgress({ phase: 'assets', value: 0, message: '正在准备导入…' });
@@ -1410,11 +1483,7 @@ async function readBatchSource(): Promise<void> {
 
 function overridesForFrame(entry: FrameEditorItem): ImportOverride[] {
     const editor = entry.editor ?? initialFrameEditor(entry.item.document);
-    return flatten(entry.item.document.tree).map((node) => normalizeFigmaSliceDecision({
-        id: node.id, action: editor.actions.get(node.id) ?? node.action, kind: editor.kinds.get(node.id) ?? node.kind,
-        nineSlice: editor.patches.has(node.id), explicit: editor.explicitIds.has(node.id),
-        ...(editor.renamedIds.has(node.id) ? { name: editor.names.get(node.id) ?? node.name } : {}),
-    }, node.patchCandidate));
+    return flatten(commonListPreview(editor).tree).map((node) => nodeOverride(node, editor, true));
 }
 
 async function importBatchFrames(settings: ImportSettings, ids?: Set<string>): Promise<void> {
@@ -1424,6 +1493,8 @@ async function importBatchFrames(settings: ImportSettings, ids?: Set<string>): P
     rememberActiveFrame();
     const entries = selectedFrames().filter(({ item }) => !ids || ids.has(item.id));
     if (!entries.length) { showToast('请先勾选要导入的界面。', true); return; }
+    const incomplete = entries.find((entry) => missingCommonList(entry.editor ?? initialFrameEditor(entry.item.document)));
+    if (incomplete) { workflow?.fail('请先为已选择的公共 List 类型指定具体预制体。'); return; }
     if (batchConflicts().size) { workflow?.fail('存在重复的 Prefab 文件名，请先在清单中改名。'); return; }
     batchImportPending = true; batchProgress = undefined; batchStopRequested = false;
     const previous = batchResult;
@@ -1809,7 +1880,8 @@ function bindEvents(): void {
     root().addEventListener('change', (event) => {
         if (state.busy) return;
         const target = event.target as HTMLInputElement | HTMLSelectElement;
-        if (!target.dataset.nameFor && !target.dataset.actionFor && !target.dataset.kindFor && !target.dataset.patchFor) return;
+        if (!target.dataset.nameFor && !target.dataset.actionFor && !target.dataset.kindFor && !target.dataset.patchFor
+            && !target.dataset.commonListFor) return;
         if (target.dataset.nameFor) {
             const node = findNode(target.dataset.nameFor);
             if (!node) return;
@@ -1825,7 +1897,16 @@ function bindEvents(): void {
             } else {
                 state.renamedIds.add(node.id);
             }
-            renderTree();
+            // A name blur can be the first click on a native select. Preserve
+            // that select instead of destroying its newly-opened menu.
+            target.value = customName;
+            root().querySelectorAll<HTMLSelectElement>('[data-action-for], [data-kind-for], [data-common-list-for]')
+                .forEach((control) => {
+                    if (control.dataset.actionFor === node.id) control.setAttribute('aria-label', `${customName} 导入方式`);
+                    if (control.dataset.kindFor === node.id) control.setAttribute('aria-label', `${customName} 节点类型`);
+                    if (control.dataset.commonListFor === node.id) control.setAttribute('aria-label', `${customName} 公共 List 预制体`);
+                });
+            renderTree(false, false);
             persistNodeOverrides();
             showToast(state.renamedIds.has(node.id)
                 ? `节点将以“${customName}”导入。`
@@ -1833,7 +1914,8 @@ function bindEvents(): void {
         } else if (target.dataset.actionFor) {
             const node = findNode(target.dataset.actionFor);
             if (node) {
-                const action = safeAction(node, target.value);
+                const action = safeAction(node, target.value, state.kinds.get(node.id) === 'commonList'
+                    && Boolean(commonListPrefabForUrl(state.commonListPrefabs.get(node.id))));
                 state.explicitIds.add(node.id);
                 if (action !== 'render' && !node.patchCandidate) {
                     state.patches.delete(node.id);
@@ -1848,12 +1930,28 @@ function bindEvents(): void {
                 persistNodeOverrides();
             }
         } else if (target.dataset.kindFor) {
-            state.kinds.set(target.dataset.kindFor, target.value as NodeKind);
-            state.explicitIds.add(target.dataset.kindFor);
+            const node = findNode(target.dataset.kindFor);
+            if (!node) return;
+            const kind = target.value as NodeKind;
+            if (state.actions.get(node.id) === 'render') state.renderKinds.set(node.id, kind === 'button' ? 'button' : 'sprite');
+            else state.kinds.set(node.id, kind);
+            state.explicitIds.add(node.id);
+            reconcileActions();
             root().querySelectorAll<HTMLElement>('[data-preset]')
                 .forEach((button) => button.classList.remove('active'));
             renderTree();
             persistNodeOverrides();
+        } else if (target.dataset.commonListFor) {
+            const node = findNode(target.dataset.commonListFor);
+            if (!node || state.kinds.get(node.id) !== 'commonList' || state.actions.get(node.id) !== 'generate') return;
+            const prefab = commonListPrefabForUrl(target.value);
+            if (prefab) {
+                state.commonListPrefabs.set(node.id, prefab.url);
+            } else {
+                state.commonListPrefabs.delete(node.id);
+            }
+            state.explicitIds.add(node.id);
+            reconcileActions(); renderTree(); persistNodeOverrides();
         } else if (target.dataset.patchFor) {
             // Also reject a stale panel/programmatic attempt to disable a valid
             // Figma definition; the source decision is shared with the importer.
@@ -1935,7 +2033,8 @@ module.exports = Editor.Panel.define({
     async ready() {
         panelHost = this;
         importReviewPanel = new ImportReviewPanel(root(), request, setBusy);
-        workflow = new PanelWorkflow(root(), () => ({ ...state, batch: batchContext() }), (tab) => { void openImportReview(tab); });
+        workflow = new PanelWorkflow(root(), () => ({ ...state, batch: batchContext(), validationError: commonListValidationError() }),
+            (tab) => { void openImportReview(tab); });
         bindEvents();
         try {
             const initial = await request<{

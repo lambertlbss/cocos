@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { COMMON_LIST_PREFABS } from '../../source/common-list';
 
 export const ImportActionSchema = z.enum(['ignore', 'generate', 'render', 'transform']);
 export const NodeKindSchema = z.enum([
@@ -10,7 +11,11 @@ export const NodeKindSchema = z.enum([
     'button',
     'scrollView',
     'layout',
+    'commonList',
 ]);
+
+export const CommonListPrefabSchema = z.enum(COMMON_LIST_PREFABS.map((prefab) => prefab.url) as [string, ...string[]])
+    .describe('CommonList 目录中的精确 Prefab URL；未提供 action 时默认选择 generate，明确的 action 优先。仅 generate+commonList 启用引用，render/transform/ignore 保留记忆选择但不引用。');
 
 const DocumentSessionIdSchema = z.string()
     .trim()
@@ -69,7 +74,7 @@ export const ListNodesInputSchema = z.object({
     types: z.array(z.string().trim().min(1).max(64)).max(100).optional()
         .describe('可选 Figma 节点类型过滤。'),
     actions: z.array(ImportActionSchema).max(4).optional(),
-    kinds: z.array(NodeKindSchema).max(8).optional(),
+    kinds: z.array(NodeKindSchema).max(9).optional(),
     warningOnly: z.boolean().default(false),
     depth: z.number().int().min(0).max(32).default(8),
     limit: z.number().int().min(1).max(200).default(50),
@@ -104,13 +109,15 @@ const UpdateNodeItemSchema = z.object({
     action: ImportActionSchema.optional(),
     kind: NodeKindSchema.optional(),
     nineSlice: z.boolean().optional(),
+    commonListPrefab: CommonListPrefabSchema.optional(),
     name: z.string().trim().min(1).max(256).nullable().optional(),
 }).strict().refine(
     (value) => value.action !== undefined
         || value.kind !== undefined
         || value.nineSlice !== undefined
+        || value.commonListPrefab !== undefined
         || value.name !== undefined,
-    '每个 updates 项至少需要包含 action、kind、nineSlice 或 name。',
+    '每个 updates 项至少需要包含 action、kind、nineSlice、commonListPrefab 或 name。',
 );
 
 export const UpdateNodesInputSchema = z.object({
@@ -203,6 +210,7 @@ const ListedNodeSchema = z.object({
     preferredAction: ImportActionSchema,
     action: ImportActionSchema,
     kind: NodeKindSchema,
+    commonListPrefab: CommonListPrefabSchema.optional(),
     nineSlice: z.boolean(),
     explicit: z.boolean(),
     suppressed: z.boolean(),
@@ -234,6 +242,7 @@ const ImportOverrideOutputSchema = z.object({
     nineSlice: z.boolean(),
     explicit: z.boolean().optional(),
     name: z.string().optional(),
+    commonListPrefab: CommonListPrefabSchema.optional(),
 });
 
 export const UpdateNodesOutputSchema = z.object({
