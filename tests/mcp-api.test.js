@@ -217,6 +217,39 @@ async function rejectsWithCode(operation, code) {
     });
 }
 
+test('empty is opt-in, skips descendants and preserves their preferences when switched back', async () => {
+    const { api, importCalls } = createHostFixture();
+    const documentSessionId = await fetchSession(api);
+    const list = async () => (await api.invoke('listNodes', { documentSessionId })).nodes;
+    assert.equal((await list()).some(node => node.action === 'empty'), false);
+    await api.invoke('updateNodes', { documentSessionId, updates: [
+        { nodeId: 'panel', action: 'empty', name: 'Slot' },
+        { nodeId: 'btn', action: 'empty' },
+    ] });
+    const nodes = await list();
+    const slot = nodes.find(node => node.nodeId === 'panel');
+    assert.equal(slot.cocosName, 'Slot');
+    assert.equal(slot.action, 'empty');
+    assert.equal(slot.reason, 'empty-node');
+    for (const child of nodes.filter(node => node.parentNodeId === 'panel')) {
+        assert.equal(child.suppressed, true);
+        assert.equal(child.action, 'ignore');
+    }
+    await api.invoke('importDocument', { documentSessionId, operationId: 'empty-import', confirm: true });
+    const sent = importCalls[0].request.overrides;
+    assert.equal(sent.find(node => node.id === 'panel').action, 'empty');
+    assert.equal(sent.find(node => node.id === 'title').action, 'ignore');
+    await api.invoke('updateNodes', { documentSessionId, updates: [{ nodeId: 'panel', action: 'generate' }] });
+    const restored = await list();
+    const button = restored.find(node => node.nodeId === 'btn');
+    assert.equal(button.preferredAction, 'empty');
+    assert.equal(button.action, 'empty');
+    assert.equal(button.kind, 'node');
+    assert.equal(button.nineSlice, false);
+    assert.equal(button.warning, undefined);
+    assert.equal(restored.find(node => node.nodeId === 'title').action, 'generate');
+});
+
 test('CommonList selections are atomic catalog-backed references with suppressed descendants', async () => {
     const { api, saveCalls, importCalls } = createHostFixture();
     const documentSessionId = await fetchSession(api);

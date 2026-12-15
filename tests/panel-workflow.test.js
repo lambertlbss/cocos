@@ -163,6 +163,100 @@ test('workflow gates future steps and importing until a design is read and setti
     assert.equal(ui.calls('import-selection').length, 0);
 });
 
+test('shows inferred ScrollView as automatic and omits the manual option', async (t) => {
+    const document = design();
+    document.tree[0].kind = 'scrollView';
+    const ui = await panelFixture(t, { initial: { document }, handlers: { 'import-selection': () => ({ created: 1 }) } });
+    const select = ui.get('[data-kind-for="1:1"]');
+    assert.equal(select.value, 'auto');
+    assert.ok(!select.children.some((option) => option.value === 'scrollView'));
+    await ui.goToConfirm();
+    await ui.click('#import-button');
+    const request = ui.calls('import-selection').at(-1).args[0];
+    assert.equal(request.overrides.find((item) => item.id === '1:1').kind, 'auto');
+});
+
+test('manual empty keeps the frame name and dimensions, hides visual settings and saves child choices independently', async (t) => {
+    const document = design();
+    document.nodeOverrides = [{ id: '1:1:child', kind: 'richText', action: 'generate', nineSlice: false, explicit: true }];
+    const ui = await panelFixture(t, { initial: { document }, handlers: { 'import-selection': () => ({ created: 1 }) } });
+    const change = async (control, value) => {
+        control.value = value;
+        await ui.root.emit('change', { target: control }); await flush();
+    };
+    const setAction = (value) => change(ui.get('[data-action-for="1:1"]'), value);
+    assert.equal(ui.get('[data-action-for="1:1"]').value, 'generate');
+    await setAction('empty');
+    await change(ui.get('[data-name-for="1:1"]'), 'Placeholder');
+    assert.equal(ui.get('[data-node-id="1:1"] .node-action-badge').textContent, '空节点');
+    assert.equal(ui.get('[data-node-id="1:1:child"] .node-action-badge').textContent, '忽略');
+    assert.equal(ui.root.querySelector('[data-kind-for="1:1"]'), null);
+    assert.equal(ui.root.querySelector('[data-patch-for="1:1"]'), null);
+    assert.equal(ui.get('#preview-stage').classList.contains('is-empty-node'), true);
+    assert.equal(ui.get('#preview-meta').textContent, 'Placeholder · 640×480');
+    assert.match(ui.get('.node-inspector-note').textContent, /只保留节点名和画框/);
+    assert.equal(ui.calls('get-preview').length, 0);
+    assert.match(ui.get('#selection-summary').textContent, /1 \/ 2/);
+    const saved = ui.calls('save-node-overrides').at(-1).args[1];
+    assert.equal(saved[0].action, 'empty'); assert.equal(saved[0].kind, 'node');
+    assert.equal(saved[0].name, 'Placeholder'); assert.equal(saved[0].explicit, true);
+    assert.equal(saved[1].action, 'generate'); assert.equal(saved[1].kind, 'richText');
+    await setAction('generate');
+    assert.equal(ui.get('#preview-stage').classList.contains('is-empty-node'), false);
+    assert.equal(ui.get('[data-node-id="1:1:child"] .node-action-badge').textContent, '生成');
+    await setAction('empty');
+    await ui.goToConfirm(); await ui.click('#import-button'); await flush();
+    const payload = ui.calls('import-selection').at(-1).args[0].overrides;
+    assert.equal(payload[0].action, 'empty'); assert.equal(payload[0].nineSlice, false);
+    assert.equal(payload[1].action, 'ignore');
+    const reopened = await panelFixture(t, { initial: { document: { ...document, nodeOverrides: saved } } });
+    assert.equal(reopened.get('[data-action-for="1:1"]').value, 'empty');
+    for (const preset of ['smart', 'editable', 'visual']) {
+        await reopened.click(`[data-preset="${preset}"]`); await flush();
+        assert.notEqual(reopened.get('[data-action-for="1:1"]').value, 'empty');
+    }
+});
+
+test('a pending source preview cannot replace an empty frame and switching back fetches the current preview', async (t) => {
+    const pending = deferred();
+    const ui = await panelFixture(t, { handlers: { 'get-preview': () => pending.promise } });
+    await ui.get('#tree').emit('click', { target: ui.get('[data-node-id="1:1"]') }); await flush();
+    assert.equal(ui.calls('get-preview').length, 1);
+    const change = async (value) => {
+        const action = ui.get('[data-action-for="1:1"]');
+        action.value = value;
+        await ui.root.emit('change', { target: action }); await flush();
+    };
+    await change('empty');
+    pending.resolve({ url: 'old-preview' }); await flush();
+    assert.equal(ui.get('#preview-stage').classList.contains('is-empty-node'), true);
+    assert.equal(ui.get('#preview-image').src, '');
+    ui.handlers['get-preview'] = () => ({ url: 'current-preview' });
+    await change('generate');
+    assert.equal(ui.get('#preview-stage').classList.contains('is-empty-node'), false);
+    assert.equal(ui.get('#preview-image').src, 'current-preview');
+});
+
+test('empty on a Figma slice bypasses the forced PNG and restores the remembered List on demand', async (t) => {
+    const url = require('../dist/common-list').COMMON_LIST_PREFABS[0].url;
+    const document = design();
+    Object.assign(document.tree[0], { patchCandidate: true, action: 'render', kind: 'sprite', reason: 'slice-resource' });
+    document.nodeOverrides = [{ id: '1:1', action: 'generate', kind: 'commonList', explicit: true, commonListPrefab: url }];
+    const ui = await panelFixture(t, { initial: { document } });
+    const action = ui.get('[data-action-for="1:1"]');
+    action.value = 'empty'; await ui.root.emit('change', { target: action }); await flush();
+    assert.equal(ui.get('[data-action-for="1:1"]').value, 'empty');
+    assert.equal(ui.root.querySelector('[data-common-list-for="1:1"]'), null);
+    const saved = ui.calls('save-node-overrides').at(-1).args[1][0];
+    assert.equal(saved.action, 'empty'); assert.equal(saved.kind, 'node');
+    assert.equal(saved.nineSlice, false); assert.equal(saved.commonListPrefab, url);
+    const reopened = await panelFixture(t, { initial: { document: { ...document, nodeOverrides: [saved] } } });
+    const restored = reopened.get('[data-action-for="1:1"]');
+    assert.equal(restored.value, 'empty');
+    restored.value = 'generate'; await reopened.root.emit('change', { target: restored }); await flush();
+    assert.equal(reopened.get('[data-common-list-for="1:1"]').value, url);
+});
+
 test('common List choices require a catalog selection, suppress children and retain the choice when switching types', async (t) => {
     const catalog = require('../dist/common-list').COMMON_LIST_PREFABS;
     const ui = await panelFixture(t, { handlers: { 'import-selection': () => ({ created: 1, updated: 0 }) } });
@@ -209,7 +303,7 @@ test('remembered common List selections follow PNG and retain independent raster
     assert.equal(ui.get('[data-action-for="1:1"]').value, 'generate');
     assert.equal(ui.get('[data-patch-for="1:1"]').checked, false);
     const action = ui.get('[data-action-for="1:1"]');
-    assert.deepEqual(action.children.map((option) => option.value), ['ignore', 'generate', 'render', 'transform']);
+    assert.deepEqual(action.children.map((option) => option.value), ['ignore', 'generate', 'render', 'transform', 'empty']);
     action.value = 'render'; await ui.root.emit('change', { target: action }); await flush();
     assert.equal(ui.get('[data-action-for="1:1"]').value, 'render');
     assert.equal(ui.get('[data-patch-for="1:1"]').checked, true);
@@ -621,6 +715,26 @@ async function batchFixture(t, options = {}) {
         assert.equal(ui.step(), 2);
     } };
 }
+
+test('batch frame switching keeps a saved empty choice isolated from other frames', async (t) => {
+    const first = frameItem('1:1', 'Home_ui'), second = frameItem('2:1', 'Bag_ui');
+    first.document.nodeOverrides = [{ id: '1:1', action: 'empty', kind: 'node', explicit: true }];
+    const ui = await batchFixture(t, { items: [first, second], handlers: {
+        'import-batch': () => ({ id: 'empty-batch', stopped: false, completed: 0, total: 2, items: [] }),
+    } });
+    await ui.configure();
+    assert.equal(ui.get('[data-action-for="1:1"]').value, 'empty');
+    assert.equal(ui.get('[data-preset="smart"]').classList.contains('active'), false);
+    await ui.click(`[data-batch-frame="${second.id}"]`); await flush();
+    assert.equal(ui.get('[data-action-for="2:1"]').value, 'generate');
+    assert.equal(ui.get('[data-preset="smart"]').classList.contains('active'), true);
+    await ui.goToConfirm(); await ui.click('#import-button'); await flush();
+    const items = ui.calls('import-batch').at(-1).args[0].items;
+    assert.equal(items[0].overrides[0].action, 'empty');
+    assert.equal(items[0].overrides[1].action, 'ignore');
+    assert.equal(items[1].overrides[0].action, 'generate');
+    assert.equal(items[1].overrides[1].action, 'generate');
+});
 
 test('batch frames retain independent common List choices and block an incomplete selected frame', async (t) => {
     const catalog = require('../dist/common-list').COMMON_LIST_PREFABS;

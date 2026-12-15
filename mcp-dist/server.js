@@ -30526,20 +30526,29 @@ var COMMON_LIST_PREFABS = [
   { name: "PopupItemInfoList", url: `${COMMON_PREFAB_ROOT}popup/PopupItemInfoList.prefab` }
 ];
 
-// mcp/src/schemas.ts
-var ImportActionSchema = external_exports3.enum(["ignore", "generate", "render", "transform"]);
-var NodeKindSchema = external_exports3.enum([
+// source/import-actions.ts
+var IMPORT_ACTIONS = [
+  "ignore",
+  "generate",
+  "render",
+  "transform",
+  "empty"
+];
+var NODE_OVERRIDE_KINDS = [
   "auto",
   "node",
   "sprite",
   "label",
   "richText",
   "button",
-  "scrollView",
   "layout",
   "commonList"
-]);
-var CommonListPrefabSchema = external_exports3.enum(COMMON_LIST_PREFABS.map((prefab) => prefab.url)).describe("CommonList 目录中的精确 Prefab URL；未提供 action 时默认选择 generate，明确的 action 优先。仅 generate+commonList 启用引用，render/transform/ignore 保留记忆选择但不引用。");
+];
+
+// mcp/src/schemas.ts
+var ImportActionSchema = external_exports3.enum(IMPORT_ACTIONS);
+var NodeKindSchema = external_exports3.enum([...NODE_OVERRIDE_KINDS, "scrollView"]);
+var CommonListPrefabSchema = external_exports3.enum(COMMON_LIST_PREFABS.map((prefab) => prefab.url)).describe("CommonList 目录中的精确 Prefab URL。仅 generate+commonList 启用引用，其他导入方式保留选择。");
 var DocumentSessionIdSchema = external_exports3.string().trim().min(1).max(256).describe("由 figma_importer_fetch_document 返回的文档会话 ID。");
 var NodeIdSchema = external_exports3.string().trim().min(1).max(256).describe("Figma nodeId，例如 410:5000。");
 var OperationIdSchema = external_exports3.string().trim().min(8).max(128).regex(/^[A-Za-z0-9._:-]+$/).describe("本次导入的客户端唯一 ID；超时重试必须复用同一个值。");
@@ -30566,7 +30575,7 @@ var ListNodesInputSchema = external_exports3.object({
   rootNodeId: NodeIdSchema.optional().describe("可选的查询子树根节点。"),
   search: external_exports3.string().trim().max(256).optional().describe("按 Figma 名、Cocos 名或节点路径搜索。"),
   types: external_exports3.array(external_exports3.string().trim().min(1).max(64)).max(100).optional().describe("可选 Figma 节点类型过滤。"),
-  actions: external_exports3.array(ImportActionSchema).max(4).optional(),
+  actions: external_exports3.array(ImportActionSchema).max(IMPORT_ACTIONS.length).optional(),
   kinds: external_exports3.array(NodeKindSchema).max(9).optional(),
   warningOnly: external_exports3.boolean().default(false),
   depth: external_exports3.number().int().min(0).max(32).default(8),
@@ -30592,8 +30601,8 @@ var RenameNodesInputSchema = external_exports3.object({
 }).strict();
 var UpdateNodeItemSchema = external_exports3.object({
   nodeId: NodeIdSchema,
-  action: ImportActionSchema.optional(),
-  kind: NodeKindSchema.optional(),
+  action: ImportActionSchema.optional().describe("只有用户明确指定当前节点为空节点时才选 empty。仅保留节点名和画框，跳过自身内容及全部子层。"),
+  kind: external_exports3.enum(NODE_OVERRIDE_KINDS).optional(),
   nineSlice: external_exports3.boolean().optional(),
   commonListPrefab: CommonListPrefabSchema.optional(),
   name: external_exports3.string().trim().min(1).max(256).nullable().optional()
@@ -30877,7 +30886,7 @@ function registerFigmaImporterTools(server, bridge) {
 
 // mcp/src/server.ts
 var MCP_SERVER_NAME = "figma-importer-cocos-mcp-server";
-var MCP_SERVER_VERSION = "1.0.74";
+var MCP_SERVER_VERSION = "1.0.79";
 function createBridgeClient(options = {}) {
   return new McpBridgeClient(options);
 }

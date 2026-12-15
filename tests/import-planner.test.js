@@ -26,7 +26,7 @@ test('resolved prefab plans explain Figma sizing for Popup-prefixed references o
     }
 });
 
-test('prefab parameters normalize every non-ignore strategy to a structural instance carrier', () => {
+test('prefab parameters normalize generate, render and transform to a structural instance carrier', () => {
     for (const action of ['generate', 'render', 'transform']) {
         const input = { action, kind: 'button', nineSlice: true, explicit: true, name: 'RenamedCarrier' };
         assert.deepEqual(normalizePrefabDecision(input, 'ReusableButton'), {
@@ -108,7 +108,7 @@ test('prefab plan annotations keep the original subtree available for panel conf
     assert.equal(root.children.length, 1);
     const { actionOptionsForNode, effectiveKindForNode, resolveEffectiveActions,
         strategySummaryForNode } = require('../dist/panels/default/model');
-    assert.deepEqual(actionOptionsForNode(annotated[0]).map(([action]) => action), ['ignore', 'generate']);
+    assert.deepEqual(actionOptionsForNode(annotated[0]).map(([action]) => action), ['ignore', 'generate', 'empty']);
     assert.equal(effectiveKindForNode(annotated[0], 'button', 'render', true), 'node');
     assert.match(strategySummaryForNode(annotated[0], true).strategy, /Prefab/);
     const effective = resolveEffectiveActions(annotated, new Map([[root.id, 'transform']]), new Set([root.id]));
@@ -199,6 +199,84 @@ function slicedChild(id, name, frame = { x: 0, y: 0, width: 100, height: 100 }) 
         })),
     };
 }
+
+test('empty is never automatic and takes precedence over text, vectors, slices, exports and Prefab markers', () => {
+    const fixtures = [
+        node({ id: 'empty:text', type: 'TEXT', characters: 'Leave out', style: { fontFamily: 'F' } }),
+        node({ id: 'empty:vector', type: 'VECTOR', fills: [{ type: 'SOLID' }] }),
+        node(slicedChild('empty:slice', 'img_sliced')),
+        node({ id: 'empty:ref', type: 'INSTANCE', name: 'btn_ref', exportSettings: [{ format: 'PNG' }],
+            componentProperties: { prefab: { type: 'TEXT', value: 'MissingAsset' } },
+            children: [{ id: 'empty:inner', type: 'TEXT', characters: 'Leave out' }] }),
+    ];
+    for (const source of fixtures) {
+        const automatic = decisionsFor([source]);
+        assert.notEqual(resolveAutomaticMergeDecisions([source], automatic).get(source.id).action, 'empty');
+        const override = { action: 'empty', kind: 'button', nineSlice: true, explicit: true, name: 'slot',
+            commonListPrefab: 'db://assets/List.prefab' };
+        const input = decisionsFor([source], { [source.id]: override });
+        const decisions = resolveAutomaticMergeDecisions([source], input);
+        assert.deepEqual(decisions.get(source.id), { ...override, kind: 'node', nineSlice: false });
+        assert.deepEqual(input.get(source.id), override, 'the saved choice remains untouched');
+        const plans = compileImportPlan([source], decisions);
+        assert.deepEqual([...plans.keys()], [source.id]);
+        const plan = plans.get(source.id);
+        assert.equal(plan.reason, 'empty-node');
+        assert.match(importPlanReasonText(plan.reason), /节点名.*画框/);
+        assert.equal(plan.kind, 'node');
+        assert.equal(plan.fold, undefined);
+        assert.equal(plan.warning, undefined);
+        const spec = makeSpec(source, undefined, decisions, plans, indexNodes([source]),
+            new Map([[source.id, { uuid: 'previously-imported' }]]), new Map([['F', 'previous-font']]), true);
+        assert.equal(spec.action, 'empty');
+        assert.equal(spec.name, 'slot');
+        assert.deepEqual(spec.frame, source.absoluteBoundingBox);
+        assert.deepEqual(spec.children, []);
+        assert.equal(spec.flattenBoundary, true);
+        for (const key of ['sprite', 'characters', 'fontUuid', 'prefab', 'aliasFigmaIds']) {
+            assert.equal(spec[key], undefined, key);
+        }
+    }
+});
+
+test('multiple empty selections survive automatic ancestor exports, slices, vectors and semantic folds', () => {
+    const root = node({ id: 'host', name: 'img_host', exportSettings: [{ format: 'PNG' }], children: [
+        slicedChild('slice', 'img_grid'),
+        { id: 'txt', name: 'txt_title', type: 'FRAME', absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 100 },
+            children: [{ id: 'label', type: 'TEXT', characters: 'Do not absorb',
+                absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 100 } }] },
+        { id: 'vector', name: 'icon_vector', type: 'BOOLEAN_OPERATION', children: [
+            { id: 'shape', type: 'RECTANGLE' },
+        ] },
+    ] });
+    const empty = { action: 'empty', explicit: true };
+    const input = decisionsFor([root], { 'slice:0': empty, label: empty, shape: empty });
+    const decisions = resolveAutomaticMergeDecisions([root], input);
+    assert.deepEqual(resolveAutomaticMergeDecisions([root], decisions), decisions);
+    const plans = compileImportPlan([root], decisions);
+    for (const id of ['host', 'slice', 'txt', 'vector']) {
+        assert.equal(decisions.get(id).action, 'generate', id);
+        assert.equal(decisions.get(id).nineSlice, false, id);
+        assert.equal(plans.get(id).fold, undefined, id);
+    }
+    assert.notEqual(plans.get('slice').reason, 'slice-resource');
+    const spec = makeSpec(root, undefined, decisions, plans, indexNodes([root]), new Map(), new Map(), true);
+    assert.deepEqual(spec.children.map((item) => item.children[0].action), ['empty', 'empty', 'empty']);
+    assert.equal(spec.children[0].children[1].action, 'render', 'unselected siblings keep their own content');
+    assert.equal(resolveAutomaticMergeDecisions([root], decisionsFor([root])).get(root.id).action, 'render');
+});
+
+test('an explicit ancestor strategy still owns its subtree over a saved child empty choice', () => {
+    const root = prefixResourceFixture();
+    for (const action of ['ignore', 'render', 'transform', 'empty']) {
+        const decisions = resolveAutomaticMergeDecisions([root], decisionsFor([root], {
+            'merge:outer': { action, explicit: true },
+            'merge:leaf': { action: 'empty', explicit: true },
+        }));
+        assert.equal(decisions.get('merge:outer').action, action);
+        assert.equal(decisions.get(root.id).preserveForEmpty, action === 'empty' ? true : undefined);
+    }
+});
 
 test('classifies stable project naming roles', () => {
     assert.equal(semanticRoleForNode({ name: 'panel_view' }), 'panel');

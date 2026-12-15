@@ -2,7 +2,9 @@ import { createHash } from 'crypto';
 import { readdir, readFile } from 'fs/promises';
 import { basename, extname, isAbsolute, join, relative, resolve } from 'path';
 import { diagnosticTask } from '../diagnostics';
+import { normalizeCocosUuid } from '../roundtrip/uuid';
 import type { SpriteAssetSpec } from '../types';
+import { listFigmaDataIds, readFigmaData, writeFigmaData } from './figma-data';
 import { isPng, prepareNewRaster } from './raster-format';
 
 export type RasterImageExtension = 'png' | 'jpg' | 'webp' | 'gif' | 'bmp';
@@ -97,13 +99,26 @@ function validConfiguration(meta: AssetMeta | null, tiled: boolean): boolean {
     return !hasSlicedBorders(meta) || data.trimType === 'none';
 }
 
-function identityFrom(meta: AssetMeta | null): SourceIdentity | undefined {
-    const identity = meta?.userData?.figmaImporter as SourceIdentity | undefined;
-    return identity?.version === 1 && typeof identity.contentHash === 'string' && /^[0-9a-f]{64}$/.test(identity.contentHash)
-        && typeof identity.config === 'string' && identity.sources && typeof identity.sources === 'object'
-        && Object.entries(identity.sources).every(([key, value]) => /^[0-9a-f]{64}$/.test(key)
-            && typeof value === 'number' && Number.isFinite(value) && value > 0)
-        ? identity : undefined;
+function parseIdentity(raw: unknown): SourceIdentity | undefined {
+    const validHash = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+    const validConfig = (value: unknown) => typeof value === 'string'
+        && (value === '["tiled"]' || /^\["sprite"(?:,\d+){4}\]$/.test(value));
+    const data = raw as SourceIdentity | undefined;
+    if (data?.version !== 1 || !validHash(data.contentHash) || !validConfig(data.config)
+        || (data.inputHash !== undefined && !validHash(data.inputHash))
+        || !data.sources || typeof data.sources !== 'object' || Array.isArray(data.sources)
+        || !Object.keys(data.sources).length || !Object.entries(data.sources).every(([key, value]) =>
+            validHash(key) && Number.isSafeInteger(value) && value > 0)) return undefined;
+    const { version, contentHash, inputHash, config, sources, pending } = data;
+    // Carry only fields from our schema when migrating a legacy record.
+    const result: SourceIdentity = { version, contentHash, inputHash, config, sources };
+    if (pending !== undefined) {
+        if (!pending || !validHash(pending.sourceKey) || !sources[pending.sourceKey] || Object.keys(sources).length !== 1
+            || !validHash(pending.inputHash) || !validHash(pending.contentHash) || !validConfig(pending.config)) return undefined;
+        result.pending = { sourceKey: pending.sourceKey, inputHash: pending.inputHash,
+            contentHash: pending.contentHash, config: pending.config };
+    }
+    return result;
 }
 
 export function hasSlicedBorders(meta: AssetMeta | null | undefined): boolean {
@@ -268,7 +283,7 @@ export class AssetWriter {
     private readonly writeTargets = new Map<string, string>();
     private indexPromise?: Promise<void>;
     private indexVersion = -1;
-    private readonly indexed = new Map<string, AssetMeta>();
+    private readonly indexed = new Map<string, SourceIdentity | undefined>();
 
     constructor(folder: string, private readonly beforeWrite?: (url: string, existed: boolean) => Promise<void>) {
         this.folder = normalizeFolder(folder);
@@ -276,6 +291,12 @@ export class AssetWriter {
 
     private get projectRoot(): string | undefined {
         return typeof Editor !== 'undefined' && Editor.Project?.path ? resolve(Editor.Project.path) : undefined;
+    }
+
+    private get identityRoot(): string {
+        const root = this.projectRoot;
+        if (!root) throw new Error('无法确定图片来源记录的项目目录。');
+        return root;
     }
 
     private pathFor(url: string): string | undefined {
@@ -305,33 +326,56 @@ export class AssetWriter {
         catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
     }
 
+    private async readIdentity(meta: AssetMeta | null, knownIds?: ReadonlySet<string>):
+        Promise<{ identity?: SourceIdentity; legacy?: boolean }> {
+        if (!meta?.uuid) return {};
+        if (!knownIds || knownIds.has(normalizeCocosUuid(meta.uuid))) {
+            const raw = await readFigmaData(this.identityRoot, 'images', meta.uuid);
+            if (raw !== undefined) {
+                const identity = parseIdentity(raw);
+                if (!identity) throw new Error(`图片来源记录已损坏，已停止更新：${meta.uuid}`);
+                return { identity };
+            }
+        }
+        return { identity: parseIdentity(meta.userData?.figmaImporter), legacy: true };
+    }
+
+    private mappedUrls(key: string): string[] {
+        return [...this.indexed.entries()]
+            .filter(([, identity]) => identity?.sources[key])
+            .sort(([a, left], [b, right]) => right!.sources[key] - left!.sources[key] || a.localeCompare(b))
+            .map(([url]) => url);
+    }
+
     private async indexAssets(): Promise<void> {
-        const root = this.projectRoot;
-        if (!root) return;
+        const root = this.identityRoot;
         const currentVersion = assetIndexVersions.get(root) ?? 0;
         if (this.indexPromise && this.indexVersion === currentVersion) return this.indexPromise;
         this.indexVersion = currentVersion;
         this.indexed.clear();
-        const scan = async (folder: string): Promise<void> => {
+        const scan = async (folder: string, knownIds: ReadonlySet<string>): Promise<void> => {
             const entries = await readdir(folder, { withFileTypes: true });
             entries.sort((a, b) => a.name.localeCompare(b.name));
             for (const entry of entries) {
                 const path = join(folder, entry.name);
                 // Hidden directories/assets participate exactly like visible ones.
                 // Do not follow directory symlinks outside the project.
-                if (entry.isDirectory()) await scan(path);
+                if (entry.isDirectory()) await scan(path, knownIds);
                 else if (entry.isFile() && /\.(png|jpe?g|webp|gif|bmp|svg)\.meta$/i.test(entry.name)) {
                     const url = `db://${relative(root, path.slice(0, -5)).replace(/\\/g, '/')}`;
                     const meta = await this.diskMeta(url);
-                    if (meta) this.indexed.set(url, meta);
+                    if (meta) this.indexed.set(url, (await this.readIdentity(meta, knownIds)).identity);
                 }
             }
         };
-        this.indexPromise = scan(join(root, 'assets')).catch((error) => {
-            this.indexPromise = undefined;
-            this.indexed.clear();
-            throw error;
-        });
+        // List once to avoid an extra disk lookup per unrelated project image.
+        this.indexPromise = listFigmaDataIds(root, 'images')
+            .then((knownIds) => scan(join(root, 'assets'), knownIds))
+            .catch((error) => {
+                this.indexPromise = undefined;
+                this.indexed.clear();
+                throw error;
+            });
         return this.indexPromise;
     }
 
@@ -353,14 +397,12 @@ export class AssetWriter {
         return locked(this.projectRoot ?? this.folder, async () => {
             await this.indexAssets();
             const key = hash(sourceKey);
-            const candidates = [...this.indexed.entries()].filter(([, meta]) => identityFrom(meta)?.sources[key]);
-            candidates.sort((a, b) => (identityFrom(b[1])!.sources[key] - identityFrom(a[1])!.sources[key])
-                || a[0].localeCompare(b[0]));
-            for (const [url] of candidates) {
-                const meta = await this.diskMeta(url) ?? this.indexed.get(url)!;
-                const identity = identityFrom(meta);
+            for (const url of this.mappedUrls(key)) {
+                const meta = await this.diskMeta(url);
+                if (!meta) continue;
+                const { identity, legacy } = await this.readIdentity(meta);
                 const contents = await this.contentsAt(url);
-                if (!identity || identity.pending || !contents || hash(contents) !== identity.contentHash) continue;
+                if (!identity?.sources[key] || identity.pending || !contents || hash(contents) !== identity.contentHash) continue;
                 const tiled = identity.config === configKey(undefined, true);
                 if (options?.tiled !== undefined && options.tiled !== tiled) continue;
                 if (options?.sliced !== undefined && options.sliced !== hasSlicedBorders(meta)) continue;
@@ -368,6 +410,7 @@ export class AssetWriter {
                 if (identity.config !== storedConfig(meta, tiled) || !validConfiguration(meta, tiled)) continue;
                 const asset = await this.existing(url, tiled);
                 if (asset) {
+                    if (legacy) await this.saveIdentity(url, meta.uuid, identity);
                     this.events.push({ sourceKey: key, url: asset.url, action: 'reused', reason: '源标识、内容、SpriteFrame UUID 与切片配置均已验证' });
                     return asset;
                 }
@@ -385,18 +428,16 @@ export class AssetWriter {
             const inputHash = hash(bytes);
             let jpegHash: string | undefined;
             const config = configKey(options.borders, options.tiled);
-            const mapped = [...this.indexed.entries()].filter(([, meta]) => identityFrom(meta)?.sources[sourceKey]);
-            mapped.sort((a, b) => identityFrom(b[1])!.sources[sourceKey] - identityFrom(a[1])!.sources[sourceKey]);
             const named = [...this.indexed.keys()].filter((candidate) => normalized(basename(candidate, extname(candidate)))
                 === normalized(basename(url, extname(url))));
-            const candidates = [...new Set([...mapped.map(([candidate]) => candidate), url,
+            const candidates = [...new Set([...this.mappedUrls(sourceKey), url,
                 ...(/\.png$/i.test(url) ? [url.replace(/\.png$/i, '.jpg'), url.replace(/\.png$/i, '.jpeg')] : []), ...named])];
             let ownUpdate: string | undefined;
             for (const candidate of candidates) {
                 const info = await this.availableInfo(candidate);
                 if (!info) continue;
                 const meta = await assetRequest('asset-db', 'query-asset-meta', info.uuid) as AssetMeta | null;
-                const identity = identityFrom(meta);
+                const { identity } = await this.readIdentity(meta);
                 const stored = await this.contentsAt(candidate);
                 const pendingOwned = identity?.pending?.sourceKey === sourceKey
                     && Object.keys(identity.sources).length === 1;
@@ -444,7 +485,8 @@ export class AssetWriter {
                     const stored = await this.contentsAt(target);
                     const info = await this.availableInfo(target);
                     const meta = info ? await assetRequest('asset-db', 'query-asset-meta', info.uuid) as AssetMeta | null : null;
-                    if (!stored || (hash(stored) !== inputHash && identityFrom(meta)?.inputHash !== inputHash)
+                    const { identity } = await this.readIdentity(meta);
+                    if (!stored || (hash(stored) !== inputHash && identity?.inputHash !== inputHash)
                         || storedConfig(meta, options.tiled) !== config || !validConfiguration(meta, Boolean(options.tiled))) {
                         throw new Error(`资源变体地址被不同内容或切片配置占用，不会覆盖：${target}`);
                     }
@@ -483,8 +525,8 @@ export class AssetWriter {
     private async beginUpdate(url: string, bytes: Buffer, sourceKey: string, inputHash: string, config: string): Promise<void> {
         const info = await this.availableInfo(url);
         const meta = info ? await assetRequest('asset-db', 'query-asset-meta', info.uuid) as AssetMeta | null : null;
-        const identity = identityFrom(meta);
-        if (!info || !meta || !identity?.sources[sourceKey] || Object.keys(identity.sources).length !== 1) {
+        const { identity } = await this.readIdentity(meta);
+        if (!info || !meta || meta.uuid !== info.uuid || !identity?.sources[sourceKey] || Object.keys(identity.sources).length !== 1) {
             throw new Error(`资源源映射已发生变化，无法安全原位更新：${url}`);
         }
         const stored = await this.contentsAt(url);
@@ -492,37 +534,35 @@ export class AssetWriter {
             throw new Error(`资源内容已在导入期间变化，无法安全原位更新：${url}`);
         }
         const prepared = /\.jpe?g$/i.test(url) && isPng(bytes) ? prepareNewRaster(bytes).contents : bytes;
-        const next = JSON.parse(JSON.stringify(meta)) as AssetMeta;
         const pending = { sourceKey, inputHash, contentHash: hash(prepared), config };
-        next.userData.figmaImporter = { ...identity, pending } satisfies SourceIdentity;
-        await this.beforeWrite?.(url, true);
-        await assetRequest('asset-db', 'save-asset-meta', info.uuid, JSON.stringify(next, null, 2));
-        this.indexed.set(url, next);
+        await this.saveIdentity(url, info.uuid, { ...identity, pending });
     }
 
     private async bindIdentity(url: string, info: AssetInfo, meta: AssetMeta | null, sourceKey: string,
         inputHash: string, config: string, contentHash: string): Promise<void> {
         if (!meta) throw new Error(`无法持久化资源源标识：${url}`);
-        if (meta.uuid && meta.uuid !== info.uuid) throw new Error(`资源 UUID 与 Meta 不一致，不会写入源映射：${url}`);
-        const previous = identityFrom(meta);
+        if (meta.uuid !== info.uuid) throw new Error(`资源 UUID 与 Meta 不一致，不会写入源映射：${url}`);
+        const { identity: previous, legacy } = await this.readIdentity(meta);
         if (previous?.sources[sourceKey] && !previous.pending && previous.inputHash === inputHash && previous.config === config
-            && previous.contentHash === contentHash) { this.indexed.set(url, meta); return; }
-        await this.beforeWrite?.(url, true);
-        const next = JSON.parse(JSON.stringify(meta)) as AssetMeta;
-        next.userData ??= {};
-        const latestRevision = Math.max(0, ...[...this.indexed.values()]
-            .map((item) => identityFrom(item)?.sources[sourceKey] ?? 0));
-        next.userData.figmaImporter = { version: 1, contentHash, inputHash, config,
-            sources: { ...(previous?.sources ?? {}), [sourceKey]: Math.max(Date.now(), latestRevision + 1) } } satisfies SourceIdentity;
-        await assetRequest('asset-db', 'save-asset-meta', info.uuid, JSON.stringify(next, null, 2));
-        // Index only after successful persistence. A failed bind can safely retry
-        // by comparing the file's content/config without a source record.
-        this.indexed.set(url, next);
-        if (this.projectRoot) {
-            const version = (assetIndexVersions.get(this.projectRoot) ?? 0) + 1;
-            assetIndexVersions.set(this.projectRoot, version);
-            this.indexVersion = version;
+            && previous.contentHash === contentHash) {
+            if (legacy) await this.saveIdentity(url, info.uuid, previous);
+            else this.indexed.set(url, previous);
+            return;
         }
+        const latestRevision = Math.max(0, ...[...this.indexed.values()]
+            .map((item) => item?.sources[sourceKey] ?? 0));
+        await this.saveIdentity(url, info.uuid, { version: 1, contentHash, inputHash, config,
+            sources: { ...(previous?.sources ?? {}), [sourceKey]: Math.max(Date.now(), latestRevision + 1) } });
+    }
+
+    private async saveIdentity(url: string, uuid: string, identity: SourceIdentity): Promise<void> {
+        const root = this.identityRoot;
+        await writeFigmaData(root, 'images', uuid, identity);
+        // Publish completed writes only. Pending records block reuse until recovery.
+        this.indexed.set(url, identity);
+        const version = (assetIndexVersions.get(root) ?? 0) + 1;
+        assetIndexVersions.set(root, version);
+        this.indexVersion = version;
     }
 
     async initialize(): Promise<void> {

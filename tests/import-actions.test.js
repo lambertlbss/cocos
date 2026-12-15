@@ -136,7 +136,7 @@ test('Figma slice definitions lock their own render strategy without bypassing i
         assert.equal(effectiveKindForNode(sliced, 'layout', preferred, false), 'sprite');
         assert.equal(effectiveKindForNode(sliced, 'button', preferred, false), 'button');
     }
-    assert.deepEqual(actionOptionsForNode(sliced).map(([value]) => value), ['ignore', 'render']);
+    assert.deepEqual(actionOptionsForNode(sliced).map(([value]) => value), ['ignore', 'render', 'empty']);
     assert.match(strategySummaryForNode(sliced, true).strategy, /Figma 分片优先.*Figma 原始边界/);
     const ownIgnore = resolveEffectiveActions([sliced], new Map([[sliced.id, 'ignore']]), new Set([sliced.id]));
     assert.equal(ownIgnore.actions.get(sliced.id), 'ignore');
@@ -213,6 +213,7 @@ test('panel exposes PNG whole-layer without a duplicate merge-subtree option', (
         'generate',
         'render',
         'transform',
+        'empty',
     ]);
     assert.equal(containerOptions.find(([value]) => value === 'render')[1], 'PNG 整层');
 
@@ -222,6 +223,33 @@ test('panel exposes PNG whole-layer without a duplicate merge-subtree option', (
     const autoButton = treeNode({ name: 'common_btn_close', kind: 'button' });
     assert.equal(effectiveKindForNode(autoButton, 'auto', 'render'), 'button');
     assert.equal(effectiveKindForNode(autoButton, 'auto', 'generate'), 'button');
+});
+
+test('empty is manual, wins over the selected node’s visual defaults, and blocks only its descendants', () => {
+    assert.equal(blocksDescendants('empty'), true);
+    assert.equal(kindForImportAction('button', 'empty', true), 'node');
+    assert.deepEqual(kindOptionsForAction('empty'), [['node', 'Node']]);
+    for (const overrides of [
+        { kind: 'button' }, { type: 'TEXT', kind: 'label' }, { type: 'VECTOR', kind: 'sprite' },
+        { reason: 'prefab-reference' }, { reason: 'manual-export', action: 'render' },
+        { patchCandidate: true, reason: 'slice-resource', action: 'render' },
+    ]) {
+        const leaf = treeNode({ id: 'part' });
+        const node = treeNode({ ...overrides, warning: 'visual only', children: [leaf] });
+        const sibling = treeNode({ id: 'sibling' });
+        assert.notEqual(smartActionForNode(node), 'empty');
+        assert.notEqual(smartActionForNode({ ...node, action: 'empty', children: [] }), 'empty');
+        assert.equal(actionOptionsForNode(node).find(([key]) => key === 'empty')[1], '空节点');
+        const effective = resolveEffectiveActions([node, sibling], new Map([[node.id, 'empty']]),
+            new Set([node.id]), new Set([node.id]));
+        assert.equal(effective.actions.get(node.id), 'empty');
+        assert.equal(effective.actions.get(leaf.id), 'ignore');
+        assert.equal(effective.actions.get(sibling.id), 'generate');
+        assert.equal(effectiveKindForNode(node, 'button', 'empty', true), 'node');
+        const summary = strategySummaryForNode(node, true, 'empty');
+        assert.match(summary.strategy, /只保留节点名和画框/);
+        assert.equal(summary.warning, undefined);
+    }
 });
 
 test('panel exposes RichText only for editable node actions', () => {

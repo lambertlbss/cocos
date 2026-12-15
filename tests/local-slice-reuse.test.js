@@ -43,7 +43,7 @@ function setup(t, options = {}) {
     mkdirSync(join(project, 'temp'), { recursive: true });
     const extension = options.extension ?? 'png';
     const localUrl = `db://assets/shared/Panel.${extension}`;
-    const outputUrl = `db://assets/figma-importer/Panel.${extension}`;
+    const outputUrl = `db://assets/${DEFAULT_SETTINGS.assetFolder}/Panel.${extension}`;
     const asset = { uuid: 'original-sprite-frame', url: options.outputOnly ? outputUrl : localUrl,
         sliced: options.sliced !== false };
     const originalEditor = global.Editor;
@@ -81,9 +81,9 @@ function setup(t, options = {}) {
         return options.unready ? null : localAssets.get(url) ?? null;
     });
     const outputAsset = { uuid: options.outputOnly ? asset.uuid : 'generated-frame',
-        url: options.outputOnly ? outputUrl : 'db://assets/figma-importer/Panel.png', sliced: true };
+        url: options.outputOnly ? outputUrl : `db://assets/${DEFAULT_SETTINGS.assetFolder}/Panel.png`, sliced: true };
     t.mock.method(AssetWriter.prototype, 'write', async (url, bytes, borders) => {
-        assert.ok(url.startsWith('db://assets/figma-importer/'), 'never overwrite the designated source library');
+        assert.ok(url.startsWith(`db://assets/${DEFAULT_SETTINGS.assetFolder}/`), 'never overwrite the designated source library');
         writes.push({ url, bytes, borders });
         return outputAsset;
     });
@@ -416,7 +416,7 @@ test('an external Tiled bitmap is imported rather than pretending to have a reus
     const tile = tiledNode('external-pattern', 1.25, 'PATTERN');
     const result = await f.run({ localResourceFolders: [externalFolder] }, [tile]);
     assert.equal(generated.length, 1);
-    assert.match(generated[0].url, /^db:\/\/assets\/figma-importer\/Panel__tile_/);
+    assert.ok(generated[0].url.startsWith(`db://assets/${DEFAULT_SETTINGS.assetFolder}/Panel__tile_`));
     const png = PNG.sync.read(generated[0].bytes);
     assert.deepEqual([png.width, png.height], [20, 15], 'unscaled external pixels are multiplied by global 2x * paint 1.25x once');
     assert.equal(generated[0].options.tiled, true);

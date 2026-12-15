@@ -1,5 +1,6 @@
 import type {
     FigmaNode,
+    ImportAction,
     ImportDecision,
     ImportPlanReason,
     NodeImportPlan,
@@ -84,16 +85,22 @@ function defaultDecision(node: FigmaNode): ImportDecision {
     };
 }
 
-/** Valid Figma slice geometry owns its strategy; ignoring the node still wins.
+function emptyDecision<T extends ImportDecision>(decision: T): T {
+    return { ...decision, kind: 'node', nineSlice: false, explicit: true };
+}
+
+/** Valid Figma slice geometry owns its strategy unless the user omits the visuals.
  * The renderer supplies its analyzed patchCandidate instead of re-reading geometry.
  */
 export function normalizeFigmaSliceDecision<T extends ImportDecision>(decision: T, hasFigmaSlice: boolean): T {
+    if (decision.action === 'empty') return emptyDecision(decision);
     if (!hasFigmaSlice || decision.action === 'ignore') return decision;
     return { ...decision, action: 'render', kind: kindForImportAction(decision.kind, 'render', true), nineSlice: true };
 }
 
-/** An explicit Prefab parameter owns the boundary; ignoring still wins. */
+/** An explicit Prefab parameter owns the boundary unless omitted or kept empty. */
 export function normalizePrefabDecision<T extends ImportDecision>(decision: T, prefabName?: string): T {
+    if (decision.action === 'empty') return emptyDecision(decision);
     if (!prefabName?.trim() || decision.action === 'ignore') return decision;
     return { ...decision, action: 'generate', kind: 'node', nineSlice: false };
 }
@@ -103,6 +110,7 @@ function resolvedDecision(
     decisions: ReadonlyMap<string, ImportDecision>,
 ): ImportDecision {
     const decision = decisions.get(node.id) ?? defaultDecision(node);
+    if (decision.preserveForEmpty && decision.action === 'generate') return decision;
     return node.prefabName?.trim()
         ? normalizePrefabDecision(decision, node.prefabName)
         : normalizeFigmaSliceDecision(decision, isPatchCandidate(node));
@@ -110,11 +118,37 @@ function resolvedDecision(
 
 function subtreeHasPrefabBoundary(node: FigmaNode, decisions: ReadonlyMap<string, ImportDecision>): boolean {
     const decision = decisions.get(node.id) ?? defaultDecision(node);
-    if (decision.action === 'ignore') return false;
+    if (decision.action === 'ignore' || decision.action === 'empty') return false;
     if (node.prefabName?.trim()) return true;
     // A deliberate ancestor terminal strategy owns its entire subtree.
     if (decision.explicit && (decision.action === 'render' || decision.action === 'transform')) return false;
     return node.children.some((child) => subtreeHasPrefabBoundary(child, decisions));
+}
+
+/** Keep the same path to a manually selected empty node in the panel and the importer.
+ * An outer replacement, explicit raster, update or ignore still owns its whole subtree.
+ */
+export function ancestorsOfEmptyNodes<T extends { id: string; children: T[] }>(
+    roots: T[],
+    getDecision: (node: T) => { action: ImportAction; explicit?: boolean; nineSlice?: boolean },
+    isPrefab: (node: T) => boolean,
+): Set<string> {
+    const ancestors = new Set<string>();
+    const visit = (node: T): boolean => {
+        const decision = getDecision(node);
+        if (decision.action === 'empty') return true;
+        if (decision.action === 'ignore' || decision.action === 'transform' || isPrefab(node)
+            || (decision.explicit && (decision.action === 'render' || decision.nineSlice))) return false;
+        let found = false;
+        // Visit every branch, including siblings after the first match.
+        for (const child of node.children) {
+            if (visit(child)) found = true;
+        }
+        if (found) ancestors.add(node.id);
+        return found;
+    };
+    roots.forEach(visit);
+    return ancestors;
 }
 
 function visiblePaints(node: FigmaNode): boolean {
@@ -248,9 +282,20 @@ export function resolveAutomaticMergeDecisions(
     decisions: ReadonlyMap<string, ImportDecision>,
 ): Map<string, ImportDecision> {
     const result = new Map(decisions);
+    const emptyAncestors = ancestorsOfEmptyNodes(roots,
+        (node) => decisions.get(node.id) ?? { action: 'generate' },
+        (node) => Boolean(node.prefabName?.trim() || node.prefabPath));
     const visit = (node: FigmaNode, isRoot: boolean): void => {
         const decision = resolvedDecision(node, result);
-        if (node.prefabName?.trim()) {
+        if (decision.action === 'empty') {
+            result.set(node.id, decision);
+            return;
+        }
+        if (emptyAncestors.has(node.id)) {
+            // An automatic slice may already have forced Sprite in the incoming map.
+            const kind = decision.explicit ? decision.kind : inferKind(node);
+            result.set(node.id, { ...decision, action: 'generate', kind, nineSlice: false, preserveForEmpty: true });
+        } else if (node.prefabName?.trim()) {
             result.set(node.id, normalizePrefabDecision(decision, node.prefabName));
         } else if (!decision.explicit && decision.action !== 'ignore' && decision.action !== 'transform'
             && node.children.some((child) => subtreeHasPrefabBoundary(child, result))) {
@@ -286,6 +331,9 @@ function baseReason(
     decision: ImportDecision,
     isRoot: boolean,
 ): ImportPlanReason {
+    if (decision.preserveForEmpty && (isPatchCandidate(node) || hasManualExport(node) || isNamedSliceGroup(node))) {
+        return 'default-generate';
+    }
     if (decision.action !== 'ignore' && node.prefabName?.trim()) return 'prefab-reference';
     if (decision.action !== 'ignore' && isPatchCandidate(node)) return 'slice-resource';
     if (decision.explicit) return 'user-override';
@@ -402,6 +450,10 @@ export function compileImportPlan(
     const visit = (node: FigmaNode, isRoot: boolean) => {
         const decision = resolvedDecision(node, decisions);
         const role = semanticRoleForNode(node, isRoot);
+        if (decision.action === 'empty') {
+            plans.set(node.id, { nodeId: node.id, role, reason: 'empty-node', kind: 'node' });
+            return;
+        }
         const prefabReference = decision.action !== 'ignore' && Boolean(node.prefabName?.trim());
         const prefabDescendant = node.children.some((child) => subtreeHasPrefabBoundary(child, decisions));
         const children = effectiveChildren(node, decisions);
@@ -467,6 +519,7 @@ export function annotateTreeWithImportPlan(
 
 export function importPlanReasonText(reason: ImportPlanReason | undefined): string {
     switch (reason) {
+        case 'empty-node': return '只保留节点名和画框，不导入自身内容或子节点。';
         case 'ignored': return '节点策略设为忽略，不导入';
         case 'prefab-reference': return '引用项目已有 Prefab';
         case 'root-structure': return '保留为 Prefab 根结构';

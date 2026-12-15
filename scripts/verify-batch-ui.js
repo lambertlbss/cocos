@@ -20,7 +20,8 @@ async function main() {
     const modules = {};
     for (const file of ['panels/default/index', 'panels/default/workflow', 'panels/default/model',
         'panels/default/import-review', 'import-actions', 'node-name', 'importer/fonts', 'importer/assets', 'figma/url',
-        'figma/import-planner', 'figma/analyzer', 'figma/slicing', 'import-visibility', 'diagnostics']) {
+        'importer/figma-data', 'roundtrip/storage-primitives', 'roundtrip/uuid',
+        'figma/import-planner', 'figma/analyzer', 'figma/slicing', 'import-visibility', 'common-list', 'diagnostics', 'types']) {
         modules[`/dist/${file}.js`] = (await readFile(join(root, `dist/${file}.js`), 'utf8')).replace(/\/\/# sourceMappingURL=.*$/gm, '');
     }
     const html = `<!doctype html><html><body style="margin:0"><div id="host" style="height:100vh"></div><script>
@@ -125,7 +126,18 @@ async function main() {
             await checkLayout(`nodes ${width}`); await page.screenshot({ path: join(temp, `nodes-${width}.png`) });
         }
         await page.locator('#workflow-next').click();
-        await page.locator('#advanced-settings > summary').click();
+        const advanced = page.locator('#advanced-settings');
+        const advancedSummary = advanced.locator('summary');
+        assert.equal(await advanced.evaluate((details) => details.open), true, 'more settings open by default');
+        assert.equal(await fontSelect.isVisible(), true);
+        await advancedSummary.click();
+        assert.equal(await advanced.evaluate((details) => details.open), false, 'more settings can still be collapsed');
+        await advancedSummary.click();
+        assert.equal(await fontSelect.isVisible(), true);
+        for (const width of [650, 420]) {
+            await page.setViewportSize({ width, height: 860 });
+            await checkLayout(`open more settings ${width}`);
+        }
         assert.equal(await fontSelect.inputValue(), savedFont);
         await fontSelect.selectOption('');
         await page.waitForFunction(() => Object.prototype.hasOwnProperty.call(window.savedSettings.fontMap, 'Inter')
@@ -149,10 +161,26 @@ async function main() {
         await page.locator('[data-node-id="1:1:background"]').click();
         assert.equal(await page.locator('[data-patch-for="1:1:background"]').isChecked(), true);
         assert.equal(await page.locator('[data-patch-for="1:1:background"]').isDisabled(), true);
-        assert.deepEqual(await page.locator('[data-action-for="1:1:background"] option').evaluateAll(nodes => nodes.map(node => node.value)), ['ignore', 'render']);
+        assert.deepEqual(await page.locator('[data-action-for="1:1:background"] option').evaluateAll(nodes => nodes.map(node => node.value)), ['ignore', 'render', 'empty']);
+        await page.locator('[data-action-for="1:1:background"]').selectOption('empty');
+        assert.equal(await page.locator('[data-patch-for="1:1:background"]').count(), 0);
+        assert.equal(await page.locator('[data-kind-for="1:1:background"]').count(), 0);
+        assert.match(await page.locator('.node-inspector-note').textContent(), /只保留节点名和画框/);
+        assert.equal(await page.locator('#preview-image').isVisible(), false);
+        assert.equal(await page.evaluate(() => getComputedStyle(q('#preview-stage'), '::before').borderTopStyle), 'dashed');
+        await page.waitForFunction(() => !q('.toast.show'));
+        for (const width of [420, 650]) {
+            await page.setViewportSize({ width, height: 860 });
+            await page.locator('.node-inspector-note').scrollIntoViewIfNeeded();
+            await expectVisibleInspector(page);
+            await checkLayout(`empty node ${width}`);
+            await page.screenshot({ path: join(temp, `empty-${width}.png`) });
+        }
         await page.locator('[data-action-for="1:1:background"]').selectOption('ignore');
         assert.equal(await page.locator('[data-action-for="1:1:background"]').inputValue(), 'ignore');
         await page.locator('[data-action-for="1:1:background"]').selectOption('render');
+        await page.locator('[data-node-id="1:1:button"]').click();
+        await page.locator('[data-action-for="1:1:button"]').selectOption('empty');
         await page.locator('#workflow-next').click();
         assert.equal(await page.locator('[data-batch-name]').count(), 3);
         await page.locator('#import-button').click();
@@ -161,6 +189,8 @@ async function main() {
         assert.equal(initialImport.settings.importHiddenLayers, false);
         assert.equal(initialImport.settings.fontMap.Inter, projectFont);
         assert.equal(initialImport.items.length, 3);
+        assert.equal(initialImport.items[0].overrides.find(node => node.id === '1:1:button').action, 'empty');
+        assert.equal(initialImport.items[1].overrides.find(node => node.id === '2:1:button').action, 'generate');
         for (const item of initialImport.items) {
             assert.equal(item.overrides.find(node => node.id.endsWith(':hidden')).action, 'ignore',
                 'the shared hidden setting applies to inactive frame editors too');
@@ -243,6 +273,15 @@ async function main() {
         assert.deepEqual(errors, []);
         console.log(`Compiled batch panel browser checks passed: persisted/unavailable/default font mappings, shared hidden-layer filtering and restoration, Figma slice priority/ignore, Section list, Frame tabs, independent edits, full node controls, shared settings, stop/resume/retry, per-item reports, deferred removal/switch ordering and reimport, and 650/420px layout. Screenshots: ${temp}`);
     } finally { await browser.close(); server.close(); }
+}
+
+async function expectVisibleInspector(page) {
+    for (const selector of ['#preview-stage', '[data-action-for="1:1:background"]', '.node-inspector-note']) {
+        const box = await page.locator(selector).boundingBox();
+        const content = await page.locator('.workflow-content').boundingBox();
+        assert.ok(box && box.y >= content.y - 1 && box.y + box.height <= content.y + content.height + 1,
+            `empty node inspector is visible: ${selector}`);
+    }
 }
 
 main().catch((error) => { console.error(error); process.exitCode = 1; });

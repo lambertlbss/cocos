@@ -311,7 +311,7 @@ export class PanelWorkflow {
         if (advanced) {
             const folders = [0, 1, 2].filter((index) => this.get<HTMLInputElement>(`#local-resource-folder-${index}`).value.trim()).length;
             const fonts = Array.from(this.host.querySelectorAll<HTMLSelectElement>('[data-font-family]')).filter((select) => select.value).length;
-            advanced.textContent = `本地目录 ${folders} 项 · 字体映射 ${fonts} 项 · 可按需展开`;
+            advanced.textContent = `本地目录 ${folders} 项 · 字体映射 ${fonts} 项`;
         }
         this.get('#action-note').textContent = !context.runtimeCompatible ? '主进程与面板版本不一致，请保存项目并完整重启 Cocos Creator。'
             : context.validationError ?? (

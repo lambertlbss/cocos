@@ -1,21 +1,12 @@
 import { z } from 'zod';
 import { COMMON_LIST_PREFABS } from '../../source/common-list';
+import { IMPORT_ACTIONS, NODE_OVERRIDE_KINDS } from '../../source/import-actions';
 
-export const ImportActionSchema = z.enum(['ignore', 'generate', 'render', 'transform']);
-export const NodeKindSchema = z.enum([
-    'auto',
-    'node',
-    'sprite',
-    'label',
-    'richText',
-    'button',
-    'scrollView',
-    'layout',
-    'commonList',
-]);
+export const ImportActionSchema = z.enum(IMPORT_ACTIONS);
+export const NodeKindSchema = z.enum([...NODE_OVERRIDE_KINDS, 'scrollView']);
 
 export const CommonListPrefabSchema = z.enum(COMMON_LIST_PREFABS.map((prefab) => prefab.url) as [string, ...string[]])
-    .describe('CommonList 目录中的精确 Prefab URL；未提供 action 时默认选择 generate，明确的 action 优先。仅 generate+commonList 启用引用，render/transform/ignore 保留记忆选择但不引用。');
+    .describe('CommonList 目录中的精确 Prefab URL。仅 generate+commonList 启用引用，其他导入方式保留选择。');
 
 const DocumentSessionIdSchema = z.string()
     .trim()
@@ -73,7 +64,7 @@ export const ListNodesInputSchema = z.object({
         .describe('按 Figma 名、Cocos 名或节点路径搜索。'),
     types: z.array(z.string().trim().min(1).max(64)).max(100).optional()
         .describe('可选 Figma 节点类型过滤。'),
-    actions: z.array(ImportActionSchema).max(4).optional(),
+    actions: z.array(ImportActionSchema).max(IMPORT_ACTIONS.length).optional(),
     kinds: z.array(NodeKindSchema).max(9).optional(),
     warningOnly: z.boolean().default(false),
     depth: z.number().int().min(0).max(32).default(8),
@@ -106,8 +97,8 @@ export const RenameNodesInputSchema = z.object({
 
 const UpdateNodeItemSchema = z.object({
     nodeId: NodeIdSchema,
-    action: ImportActionSchema.optional(),
-    kind: NodeKindSchema.optional(),
+    action: ImportActionSchema.optional().describe('只有用户明确指定当前节点为空节点时才选 empty。仅保留节点名和画框，跳过自身内容及全部子层。'),
+    kind: z.enum(NODE_OVERRIDE_KINDS).optional(),
     nineSlice: z.boolean().optional(),
     commonListPrefab: CommonListPrefabSchema.optional(),
     name: z.string().trim().min(1).max(256).nullable().optional(),

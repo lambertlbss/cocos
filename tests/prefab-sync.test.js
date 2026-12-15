@@ -11,7 +11,7 @@ const {
     createPrefabSyncRecord,
     figmaFrameSourceHash,
     figmaNodeIdentityKey,
-    mergePrefabSyncRecord,
+    parsePrefabSyncRecord,
     planPrefabRecoveryTarget,
     prefabJsonContainsSyncRecord,
     readPrefabSyncRecord,
@@ -70,7 +70,7 @@ test('direct references audit the real sparse instance without claiming its temp
     assert.equal(info.fileId, sourceFileId);
     assert.equal(record.managedNodeFileIds.includes(sourceFileId), false);
     assert.equal(record.nodeFileIds[figmaNodeIdentityKey(record.sourceHash, '1:2')], instance.fileId);
-    assert.deepEqual(readPrefabSyncRecord(mergePrefabSyncRecord({}, record)), record);
+    assert.deepEqual(parsePrefabSyncRecord(record), record);
 });
 
 test('direct ownership requires its instance identity in the managed and mapped node sets', () => {
@@ -186,7 +186,8 @@ test('hashes the Figma Frame source without leaking the file key or raw node id'
     assert.equal(sourceHash.includes(ROOT_NODE_ID), false);
 });
 
-test('merges the sync record into meta without dropping unrelated fields', () => {
+test('reads legacy prefab metadata without changing any fields and parses the same standalone record', () => {
+    const record = initialRecord();
     const source = {
         ver: '1.0.0',
         importer: 'prefab',
@@ -194,20 +195,14 @@ test('merges the sync record into meta without dropping unrelated fields', () =>
         userData: {
             compressionType: 'normal',
             customTool: { enabled: true },
+            figmaImporter: record,
         },
         subMetas: { retained: { uuid: 'existing-sub-meta' } },
     };
-    const record = initialRecord();
-    const merged = mergePrefabSyncRecord(source, record);
-
-    assert.equal(merged.ver, source.ver);
-    assert.equal(merged.importer, source.importer);
-    assert.equal(merged.imported, true);
-    assert.deepEqual(merged.subMetas, source.subMetas);
-    assert.equal(merged.userData.compressionType, 'normal');
-    assert.deepEqual(merged.userData.customTool, { enabled: true });
-    assert.deepEqual(merged.userData.figmaImporter, record);
-    assert.equal(source.userData.figmaImporter, undefined);
+    const original = JSON.stringify(source);
+    assert.deepEqual(readPrefabSyncRecord(source), record);
+    assert.deepEqual(parsePrefabSyncRecord(JSON.parse(JSON.stringify(record))), record);
+    assert.equal(JSON.stringify(source), original);
 });
 
 test('fails closed when an existing sync source record is malformed', () => {
@@ -222,6 +217,7 @@ test('fails closed when an existing sync source record is malformed', () => {
     ];
 
     for (const figmaImporter of malformedRecords) {
+        assert.throws(() => parsePrefabSyncRecord(figmaImporter));
         assert.throws(
             () => readPrefabSyncRecord({ userData: { figmaImporter } }),
             /figmaImporter|来源|指纹|fileId|所有权|版本|类型|节点/,
@@ -264,7 +260,7 @@ test('creates a five-entry Cocos Prefab with stable root and component fileIds',
     assert.equal(prefab[4].fileId, ROOT_FILE_ID);
 });
 
-test('stores captured Figma node identities only as hashes in prefab meta', () => {
+test('stores captured Figma node identities only as hashes in the standalone sync record', () => {
     const captured = recordPrefabSyncCapture(initialRecord(), {
         nodeFileIds: {
             '410-4756': ROOT_FILE_ID,
@@ -274,12 +270,12 @@ test('stores captured Figma node identities only as hashes in prefab meta', () =
         managedComponentFileIds: ['child-transform-id', ROOT_TRANSFORM_FILE_ID],
         managedHelperFileIds: ['generated-helper-id'],
     });
-    const metaText = JSON.stringify(mergePrefabSyncRecord({ userData: {} }, captured));
+    const recordText = JSON.stringify(captured);
 
-    assert.equal(metaText.includes(FILE_KEY), false);
-    assert.equal(metaText.includes('410-4756'), false);
-    assert.equal(metaText.includes(ROOT_NODE_ID), false);
-    assert.equal(metaText.includes(CHILD_NODE_ID), false);
+    assert.equal(recordText.includes(FILE_KEY), false);
+    assert.equal(recordText.includes('410-4756'), false);
+    assert.equal(recordText.includes(ROOT_NODE_ID), false);
+    assert.equal(recordText.includes(CHILD_NODE_ID), false);
     assert.deepEqual(Object.keys(captured.nodeFileIds).sort(), [
         figmaNodeIdentityKey(captured.sourceHash, ROOT_NODE_ID),
         figmaNodeIdentityKey(captured.sourceHash, CHILD_NODE_ID),
@@ -297,9 +293,7 @@ test('reads existing hashed node mappings and resolves their Cocos fileIds', () 
         managedComponentFileIds: [ROOT_TRANSFORM_FILE_ID],
         managedHelperFileIds: [],
     });
-    const parsed = readPrefabSyncRecord(mergePrefabSyncRecord({
-        userData: { retained: 'value' },
-    }, captured));
+    const parsed = parsePrefabSyncRecord(captured);
 
     assert.ok(parsed);
     assert.equal(parsed.schema, PREFAB_SYNC_SCHEMA);
@@ -354,7 +348,7 @@ test('schema 1 persists exact Prefab attachments and rejects unowned or duplicat
             [CHILD_FILE_ID]: { assetUuid: 'NESTED-PREFAB-UUID', instanceFileId: 'nested-instance-file' },
         } };
     const record = recordPrefabSyncCapture(initialRecord(), capture);
-    assert.deepEqual(readPrefabSyncRecord(mergePrefabSyncRecord({}, record)), record);
+    assert.deepEqual(parsePrefabSyncRecord(record), record);
     assert.equal(record.prefabInstances[CHILD_FILE_ID].assetUuid, 'nested-prefab-uuid');
     assert.equal(recordPrefabSyncCapture(record, { ...capture, prefabInstances: undefined }).prefabInstances, undefined);
     assert.equal(Object.hasOwn(initialRecord(), 'prefabInstances'), false);
@@ -364,7 +358,7 @@ test('schema 1 persists exact Prefab attachments and rejects unowned or duplicat
         { [CHILD_FILE_ID]: { assetUuid: 'nested-prefab', instanceFileId: 'short' } },
         { [CHILD_FILE_ID]: capture.prefabInstances[CHILD_FILE_ID], [ROOT_FILE_ID]: capture.prefabInstances[CHILD_FILE_ID] },
     ]) {
-        assert.throws(() => readPrefabSyncRecord(mergePrefabSyncRecord({}, { ...record, prefabInstances })), /实例|fileId/);
+        assert.throws(() => parsePrefabSyncRecord({ ...record, prefabInstances }), /实例|fileId/);
     }
 });
 

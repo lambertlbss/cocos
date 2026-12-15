@@ -32,6 +32,7 @@ import { analyzeMaskTint, verifyWhiteAlphaPng } from './figma/mask-tint';
 import { analyzeSliceGrid, type SliceAnalysis } from './figma/slicing';
 import { parseFigmaSource } from './figma/url';
 import {
+    isNodeOverrideKind,
     isTerminalAction,
     kindForImportAction,
     normalizeImportAction,
@@ -46,6 +47,7 @@ import {
     type RasterImageExtension,
 } from './importer/assets';
 import { LocalAssetCache, type CacheEntryKey } from './importer/cache';
+import { readFigmaData, writeFigmaData } from './importer/figma-data';
 import type { FontAssetOption } from './importer/fonts';
 import { LocalResourceLibrary } from './importer/local-resources';
 import { collectPrefabReferences, resolvePrefabReferences } from './importer/prefab-resources';
@@ -60,7 +62,7 @@ import {
     createMinimalPrefabJson,
     createPrefabSyncRecord,
     figmaFrameSourceHash,
-    mergePrefabSyncRecord,
+    parsePrefabSyncRecord,
     planPrefabRecoveryTarget,
     prefabJsonContainsSyncRecord,
     readPrefabSyncRecord,
@@ -83,7 +85,6 @@ import {
     type ImportOverride,
     type ImportRequest,
     type ImportSettings,
-    type NodeKind,
     type NodeImportPlan,
     type PrefabEditingState,
     type PrefabAssetSpec,
@@ -190,17 +191,6 @@ interface PrefabAssetInfo {
 }
 
 const FONT_EXTENSIONS = new Set(['.ttf', '.otf', '.fnt', '.woff', '.woff2']);
-const NODE_KINDS = new Set<NodeKind>([
-    'auto',
-    'node',
-    'sprite',
-    'label',
-    'richText',
-    'button',
-    'scrollView',
-    'layout',
-    'commonList',
-]);
 
 async function listFontAssets(): Promise<FontAssetOption[]> {
     const assetsRoot = resolve(Editor.Project.path, 'assets');
@@ -552,6 +542,7 @@ function defaultDecision(node: FigmaNode): Decision {
 
 function decisionForNode(node: FigmaNode, decisions: Map<string, Decision>): Decision {
     const decision = decisions.get(node.id) ?? defaultDecision(node);
+    if (decision.action === 'empty' || decision.preserveForEmpty) return decision;
     if (node.prefabName) return normalizePrefabDecision(decision, node.prefabName);
     if (node.type === 'TEXT' && decision.action !== 'ignore') {
         return { ...decision, action: 'generate', nineSlice: false };
@@ -588,7 +579,7 @@ export function decisionMap(overrides: ImportOverride[], tree: TreeNodeDto[]): M
         }
         const decision: Decision = {
             action,
-            kind: NODE_KINDS.has(item.kind) && (item.kind !== 'commonList' || action === 'generate')
+            kind: isNodeOverrideKind(item.kind) && (item.kind !== 'commonList' || action === 'generate')
                 ? item.kind : 'auto',
             nineSlice: item.nineSlice,
             explicit: item.explicit === true,
@@ -614,7 +605,7 @@ export function withCommonListReplacements(
     let nodeById: Map<string, FigmaNode> | undefined;
     const visit = (node: FigmaNode): FigmaNode => {
         const decision = decisions.get(node.id);
-        if (decision?.action === 'ignore') return node;
+        if (decision?.action === 'ignore' || decision?.action === 'empty') return node;
         const selection = commonListPrefabForUrl(decision?.commonListPrefab);
         let replacement: FigmaNode;
         if (selection && decision?.action === 'generate') {
@@ -649,7 +640,7 @@ export function subtreeHasExplicitOverride(
     includeNodeName = true,
 ): boolean {
     const decision = decisions.get(node.id);
-    return decision?.explicit === true
+    return decision?.action === 'empty' || decision?.explicit === true
         || (includeNodeName && Boolean(decision?.name))
         || node.children.some((child) => subtreeHasExplicitOverride(child, decisions));
 }
@@ -666,20 +657,18 @@ function safeNodeOverride(value: unknown, fallbackId = ''): ImportOverride | nul
     const item = value as Partial<ImportOverride>;
     const id = typeof item.id === 'string' && item.id ? item.id : fallbackId;
     if (!id) return null;
-    const kind = typeof item.kind === 'string' && NODE_KINDS.has(item.kind as NodeKind)
-        ? item.kind as NodeKind
-        : 'auto';
+    const kind = isNodeOverrideKind(item.kind) ? item.kind : 'auto';
     const action = normalizeImportAction(item.action);
     const commonListPrefab = kind === 'commonList' || action !== 'generate'
         ? commonListPrefabForUrl(item.commonListPrefab) : undefined;
-    const explicit = commonListPrefab ? true : item.explicit !== false && kind !== 'commonList';
+    const explicit = commonListPrefab || action === 'empty' ? true : item.explicit !== false && kind !== 'commonList';
     const name = sanitizeNodeName(item.name);
     if (!explicit && !name) return null;
     return {
         id,
         action,
         kind: kind === 'commonList' && !commonListPrefab ? 'auto' : kind,
-        nineSlice: !(action === 'generate' && commonListPrefab) && item.nineSlice === true,
+        nineSlice: action !== 'empty' && !(action === 'generate' && commonListPrefab) && item.nineSlice === true,
         explicit,
         ...(name ? { name } : {}),
         ...(commonListPrefab ? { commonListPrefab: commonListPrefab.url } : {}),
@@ -810,7 +799,7 @@ function collectAssetRequests(
         if (prepared.has(node.id)) return;
         const decision = decisionForNode(node, decisions);
         if (node.prefabName) return;
-        if (decision.action === 'ignore' || decision.action === 'transform') {
+        if (decision.action === 'ignore' || decision.action === 'transform' || decision.action === 'empty') {
             return;
         }
         const effectivelyVisible = ancestorsVisible && node.visible !== false && node.opacity > 0;
@@ -930,7 +919,7 @@ export async function buildAssets(
     const prepareMask = async (node: FigmaNode): Promise<void> => {
         const decision = decisionForNode(node, decisions);
         if (node.prefabName) return;
-        if (decision.action === 'ignore' || decision.action === 'transform' || decision.nineSlice) return;
+        if (decision.action === 'ignore' || decision.action === 'transform' || decision.action === 'empty' || decision.nineSlice) return;
         const analysis = hasPrefabDescendant(node) ? null : analyzeMaskTint(node);
         if (analysis && !subtreeHasExplicitOverride(node, decisions, false)) {
             decisions.set(node.id, { ...decision, action: 'render', kind: 'sprite', nineSlice: false });
@@ -1690,6 +1679,18 @@ export function makeSpec(
         return null;
     }
     const frame = nodeFrame(node);
+    // Build a fresh geometry-only spec before Prefab resolution or visual folding.
+    // A previous import's descendants must be removed, never aliased to this node.
+    if (decision.action === 'empty') {
+        return {
+            figmaId: node.id, name: decision.name ?? node.name, figmaType: node.type,
+            action: 'empty', kind: 'node', frame, parentFrame, intrinsicSize: node.size, isRoot,
+            rotation: node.rotation, worldRotation: parentWorldRotation + node.rotation,
+            relativeTransform: node.relativeTransform, visible: node.visible, opacity: 1,
+            clipsContent: false, cornerRadii: [0, 0, 0, 0], fills: [], strokes: [], strokeWeight: 0,
+            flattenBoundary: true, planReason: 'empty-node', children: [],
+        };
+    }
     if (node.prefabName) {
         const prefab = prefabs.get(node.id);
         if (!prefab) throw new Error(`节点“${node.name}”的 Prefab“${node.prefabName}”未通过资源预检。`);
@@ -2020,12 +2021,8 @@ async function getPendingPrefabSyncs(): Promise<Record<string, {
             || typeof (raw as { prefabUuid?: unknown }).prefabUuid !== 'string') {
             throw new Error('Prefab 待恢复同步记录已损坏，已停止导入。');
         }
-        const record = readPrefabSyncRecord({
-            userData: {
-                figmaImporter: (raw as { record?: unknown }).record,
-            },
-        });
-        if (!record || record.sourceHash !== sourceHash) {
+        const record = parsePrefabSyncRecord((raw as { record?: unknown }).record);
+        if (record.sourceHash !== sourceHash) {
             throw new Error('Prefab 待恢复同步记录来源不一致，已停止导入。');
         }
         result[sourceHash] = {
@@ -2054,73 +2051,56 @@ async function setPendingPrefabSync(
     );
 }
 
+async function loadPrefabRecord(uuid: string): Promise<PrefabSyncRecord | null> {
+    // Keep the native UUID/importer check even for a fully migrated Prefab.
+    const meta = await queryPrefabMeta(uuid);
+    const stored = await readFigmaData(Editor.Project.path, 'prefabs', uuid);
+    return stored === undefined ? readPrefabSyncRecord(meta) : parsePrefabSyncRecord(stored);
+}
+
 async function verifiedPrefabRecord(
     info: PrefabAssetInfo,
     sourceHash: string,
-): Promise<{ meta: Record<string, unknown>; record: PrefabSyncRecord }> {
-    let meta = await queryPrefabMeta(info.uuid);
-    let record = readPrefabSyncRecord(meta);
-    if (!record) {
-        throw new Error(
-            `Prefab 缺少 Figma 来源记录，无法确认是否可安全覆盖：${info.url}。请先移动或重命名该资源。`,
-        );
-    }
-    if (record.sourceHash !== sourceHash) {
+): Promise<PrefabSyncRecord> {
+    let record = await loadPrefabRecord(info.uuid);
+    if (record && record.sourceHash !== sourceHash) {
         throw new Error(`Prefab 来自另一个 Figma Frame，已拒绝覆盖：${info.url}`);
     }
     const pending = (await getPendingPrefabSyncs())[sourceHash];
     if (pending) {
-        if (pending.prefabUuid !== info.uuid || pending.record.sourceHash !== sourceHash) {
+        if (pending.prefabUuid !== info.uuid || pending.record.sourceHash !== sourceHash
+            || (record && pending.record.rootFileId !== record.rootFileId)) {
             throw new Error('检测到与目标 Prefab 不一致的待恢复同步记录，已停止导入。');
         }
         if (await storedPrefabMatchesRecord(info, pending.record)) {
-            await Editor.Message.request(
-                'asset-db',
-                'save-asset-meta',
-                info.uuid,
-                JSON.stringify(mergePrefabSyncRecord(meta, pending.record), null, 2),
-            );
-            await Editor.Message.request('asset-db', 'reimport-asset', info.uuid);
-            await waitForPrefabAsset(info.url, info.uuid);
-            meta = await queryPrefabMeta(info.uuid);
-            const recovered = readPrefabSyncRecord(meta);
-            if (!recovered || JSON.stringify(recovered) !== JSON.stringify(pending.record)) {
-                throw new Error('Prefab 增量同步记录自动恢复失败。');
-            }
-            record = recovered;
-        } else if (!await storedPrefabMatchesRecord(info, record)) {
+            await writeVerifiedPrefabRecord(info, record, pending.record);
+            record = pending.record;
+        } else if (!record || !await storedPrefabMatchesRecord(info, record)) {
             throw new Error('Prefab 文件与当前及待恢复的同步记录都不一致，已停止自动恢复。');
         }
         await setPendingPrefabSync(sourceHash, null);
     }
-    return { meta, record };
+    if (!record) {
+        throw new Error(`Prefab 缺少 Figma 来源记录，无法确认是否可安全覆盖：${info.url}。请检查项目 figma-data 目录。`);
+    }
+    return record;
 }
 
 async function writeVerifiedPrefabRecord(
     info: PrefabAssetInfo,
-    sourceHash: string,
+    previous: PrefabSyncRecord | null,
     record: PrefabSyncRecord,
 ): Promise<void> {
+    const expected = JSON.stringify(previous);
+    const next = JSON.stringify(parsePrefabSyncRecord(record));
     let lastError: unknown;
     for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
-            const meta = await queryPrefabMeta(info.uuid);
-            const existing = readPrefabSyncRecord(meta);
-            if (!existing || existing.sourceHash !== sourceHash) {
-                throw new Error('写入前 Prefab 来源记录不一致。');
+            const existing = JSON.stringify(await loadPrefabRecord(info.uuid));
+            if (existing !== expected && existing !== next) {
+                throw new Error(`Prefab 来源记录在保存期间发生变化，已拒绝提交：${info.url}`);
             }
-            await Editor.Message.request(
-                'asset-db',
-                'save-asset-meta',
-                info.uuid,
-                JSON.stringify(mergePrefabSyncRecord(meta, record), null, 2),
-            );
-            await Editor.Message.request('asset-db', 'reimport-asset', info.uuid);
-            await waitForPrefabAsset(info.url, info.uuid);
-            const saved = readPrefabSyncRecord(await queryPrefabMeta(info.uuid));
-            if (!saved || JSON.stringify(saved) !== JSON.stringify(record)) {
-                throw new Error('Prefab 来源记录写入后校验不一致。');
-            }
+            await writeFigmaData(Editor.Project.path, 'prefabs', info.uuid, record);
             return;
         } catch (error) {
             lastError = error;
@@ -2176,7 +2156,7 @@ async function prepareLinkedFramePrefab(
                 // able to locate the exact Prefab by UUID on the next attempt.
                 await setPrefabBinding(sourceHash, targetUuid);
             }
-            const verified = await verifiedPrefabRecord(targetInfo, sourceHash);
+            const record = await verifiedPrefabRecord(targetInfo, sourceHash);
             if (targetInfo.url !== prefabUrl) {
                 const conflict = await queryPrefabAsset(prefabUrl);
                 if (conflict && conflict.uuid !== targetUuid) {
@@ -2202,7 +2182,7 @@ async function prepareLinkedFramePrefab(
             }
             return {
                 info: targetInfo,
-                record: verified.record,
+                record,
             };
         }
     }
@@ -2228,36 +2208,23 @@ async function prepareLinkedFramePrefab(
             throw new Error(`无法创建 Prefab：${prefabUrl}`);
         }
         info = await waitForPrefabAsset(prefabUrl, created.uuid);
-        const meta = await queryPrefabMeta(info.uuid);
         const record = createPrefabSyncRecord(
             sourceHash,
             sourceRootId,
             rootFileId,
             rootTransformFileId,
         );
-        const nextMeta = mergePrefabSyncRecord(meta, record);
-        await Editor.Message.request(
-            'asset-db',
-            'save-asset-meta',
-            info.uuid,
-            JSON.stringify(nextMeta, null, 2),
-        );
-        await Editor.Message.request('asset-db', 'reimport-asset', info.uuid);
-        info = await waitForPrefabAsset(prefabUrl, info.uuid);
-        const verified = await verifiedPrefabRecord(info, sourceHash);
+        // A failed first write must not strand an otherwise valid newly created Prefab.
+        await setPendingPrefabSync(sourceHash, { prefabUuid: info.uuid, record });
+        await writeVerifiedPrefabRecord(info, null, record);
         await setPrefabBinding(sourceHash, info.uuid);
-        return {
-            info,
-            record: verified.record,
-        };
+        await setPendingPrefabSync(sourceHash, null);
+        return { info, record };
     }
     info = await waitForPrefabAsset(prefabUrl, info.uuid);
-    const verified = await verifiedPrefabRecord(info, sourceHash);
+    const record = await verifiedPrefabRecord(info, sourceHash);
     await setPrefabBinding(sourceHash, info.uuid);
-    return {
-        info,
-        record: verified.record,
-    };
+    return { info, record };
 }
 
 async function importLinkedFramePrefab(args: {
@@ -2344,14 +2311,9 @@ async function importLinkedFramePrefab(args: {
         await waitForSceneSaved();
         const currentInfo = await waitForPrefabAsset(prepared.info.url, prepared.info.uuid);
         if (!await storedPrefabMatchesRecord(currentInfo, nextRecord)) {
-            throw new Error('Prefab 文件未包含本次同步生成的全部 fileId，已停止更新 Meta。');
+            throw new Error('Prefab 文件未包含本次同步生成的全部 fileId，已停止更新 figma-data。');
         }
-        const currentMeta = await queryPrefabMeta(currentInfo.uuid);
-        const currentRecord = readPrefabSyncRecord(currentMeta);
-        if (!currentRecord || currentRecord.sourceHash !== sourceHash) {
-            throw new Error('Prefab 来源记录在保存期间发生变化，已拒绝提交。');
-        }
-        await writeVerifiedPrefabRecord(currentInfo, sourceHash, nextRecord);
+        await writeVerifiedPrefabRecord(currentInfo, prepared.record, nextRecord);
         await setPendingPrefabSync(sourceHash, null);
         const verified = await queryPrefabAsset(prepared.info.url);
         if (!verified) {
@@ -2539,7 +2501,7 @@ async function performImport(request: ImportRequest, operationOwner: string | nu
                 roots,
             });
             const nodeMaps = await getNodeMaps();
-            // Prefab updates persist by PrefabInfo.fileId in the asset meta;
+            // Prefab updates persist by PrefabInfo.fileId in figma-data;
             // runtime node UUIDs are session-only and must never be reused here.
             delete nodeMaps[document.fileKey];
             await Editor.Profile.setProject(packageJSON.name, 'nodeMaps', nodeMaps, 'project');
@@ -2833,7 +2795,11 @@ async function importBatch(request: BatchImportRequest): Promise<BatchImportResu
             const url = 'db://assets/' + folder + '/' + sanitizeAssetName(entry.name) + '.prefab';
             const info = await queryPrefabAsset(url);
             if (!info) continue;
-            const record = readPrefabSyncRecord(await queryPrefabMeta(info.uuid));
+            let record = await loadPrefabRecord(info.uuid);
+            const pending = pendingPrefabs[entry.item.id];
+            if (!record && pending?.prefabUuid === info.uuid && await storedPrefabMatchesRecord(info, pending.record)) {
+                record = pending.record;
+            }
             if (!record || record.sourceHash !== entry.item.id
                 || (bindings[entry.item.id] && bindings[entry.item.id] !== info.uuid)) {
                 throw new Error('“' + entry.name + '”的 Prefab 路径已被其他来源占用，请改名或调整输出目录。');

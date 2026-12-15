@@ -214,6 +214,8 @@ input[type=checkbox] { accent-color: var(--accent); }
 .preview-placeholder span { display: block; margin-bottom: 6px; color: #66757d; font-size: 23px; }
 .preview-loading { position: absolute; display: none; padding: 5px 8px; border-radius: 5px; color: var(--accent); background: #111518ef; font-size: 10px; }
 .preview-stage.is-loading .preview-loading { display: block; }
+.preview-stage.is-empty-node > * { display: none; }
+.preview-stage.is-empty-node::before { content: ""; width: var(--frame-width); height: var(--frame-height); border: 1px dashed var(--accent); }
 .node-properties { display: grid; gap: 9px; margin-top: 10px; }
 .node-properties .field { gap: 4px; }
 .node-properties .field input, .node-properties .field select { min-height: 32px; padding: 5px 8px; font-size: 11px; }

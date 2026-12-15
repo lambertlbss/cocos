@@ -1,7 +1,7 @@
 import type { BatchProgress } from './batch-types';
 import type { PrefabInstanceAttachment } from './prefab-instance';
 
-export type ImportAction = 'ignore' | 'generate' | 'render' | 'transform';
+export type ImportAction = 'ignore' | 'generate' | 'render' | 'transform' | 'empty';
 
 /** 仅用于兼容旧面板热加载期间可能发来的动作值。 */
 export type LegacyImportAction = ImportAction | 'svg' | 'merge';
@@ -31,6 +31,7 @@ export type NodeSemanticRole =
 
 export type ImportPlanReason =
     | 'ignored'
+    | 'empty-node'
     | 'prefab-reference'
     | 'root-structure'
     | 'manual-export'
@@ -53,6 +54,8 @@ export interface ImportDecision {
     action: ImportAction;
     kind: NodeKind;
     nineSlice: boolean;
+    /** Derived during planning only: retain this ancestor so an explicit empty child survives. */
+    preserveForEmpty?: boolean;
     /** 用户是否主动修改过该节点的默认策略。 */
     explicit?: boolean;
     /** 最终写入 Cocos 的节点名；不改变 Figma 原始语义名与资源匹配。 */
@@ -421,7 +424,7 @@ export interface ProgressEvent {
 
 export const DEFAULT_SETTINGS: ImportSettings = {
     sourceUrl: '',
-    assetFolder: 'figma-importer',
+    assetFolder: 'figma-importer/texture',
     prefabFolder: 'figma-importer/prefabs',
     localResourceFolders: [],
     localResourceFolder: '',

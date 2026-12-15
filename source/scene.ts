@@ -298,6 +298,12 @@ function removeMappedNodeTree(
 function normalizeSceneSpec(spec: SceneNodeSpec): SceneNodeSpec {
     const action = normalizeImportAction(spec.action as unknown);
     const kind = kindForImportAction(spec.kind, action);
+    if (action === 'empty') {
+        // An empty node owns its frame only, even if an older panel supplied a
+        // cached visual, nested Prefab, or aliases for folded source children.
+        return { ...spec, action, kind, prefab: undefined, prefabFitToFrame: false,
+            aliasFigmaIds: undefined, flattenBoundary: true, children: [] };
+    }
     const children = Array.isArray(spec.children) ? spec.children : [];
     return {
         ...spec,
@@ -356,7 +362,7 @@ function removeCollapsedMappedDescendants(
         figmaId: string;
         removesAllMappedDescendants: boolean;
         aliasFigmaIds: Set<string>;
-        prefabBoundary: boolean;
+        protectManualComponents: boolean;
     }> = [];
     const collectBoundaries = (nodes: SceneNodeSpec[]) => {
         for (const spec of nodes) {
@@ -365,7 +371,7 @@ function removeCollapsedMappedDescendants(
                     figmaId: spec.figmaId,
                     removesAllMappedDescendants: true,
                     aliasFigmaIds: new Set(),
-                    prefabBoundary: Boolean(spec.prefab),
+                    protectManualComponents: Boolean(spec.prefab) || spec.action === 'empty',
                 });
                 continue;
             }
@@ -375,7 +381,7 @@ function removeCollapsedMappedDescendants(
                     figmaId: spec.figmaId,
                     removesAllMappedDescendants: false,
                     aliasFigmaIds: new Set(aliasFigmaIds),
-                    prefabBoundary: false,
+                    protectManualComponents: false,
                 });
             }
             collectBoundaries(spec.children);
@@ -394,7 +400,7 @@ function removeCollapsedMappedDescendants(
         return 0;
     }
     const staleNodes = new Map<string, any>();
-    const prefabStaleNodes = new Set<any>();
+    const guardedStaleNodes = new Set<any>();
     for (const [figmaId, uuid] of Object.entries(existingMap)) {
         if (figmaId === '__root__' || retainedUuids.has(uuid)) {
             continue;
@@ -407,7 +413,7 @@ function removeCollapsedMappedDescendants(
             const node = findByUuid(boundary.node, uuid);
             if (node && node !== boundary.node) {
                 staleNodes.set(node.uuid, node);
-                if (boundary.prefabBoundary) prefabStaleNodes.add(node);
+                if (boundary.protectManualComponents) guardedStaleNodes.add(node);
                 break;
             }
         }
@@ -418,9 +424,10 @@ function removeCollapsedMappedDescendants(
     const staleUuids = new Set(staleNodes.keys());
     const generatedTypes = [cc.UITransform, cc.LabelOutline, cc.Mask, cc.Graphics, cc.Sprite, cc.Label,
         cc.RichText, cc.Layout, cc.ScrollView, cc.Button, cc.UIOpacity];
-    for (const node of prefabStaleNodes) {
+    for (const node of guardedStaleNodes) {
+        if (nativePrefabIdentity(node)) continue;
         if (nodeComponents(node).some((component) => !generatedTypes.includes(component.constructor))) {
-            throw new Error(`待替换的 Figma 子节点“${node.name}”含有手工组件，已停止导入 Prefab。`);
+            throw new Error(`待替换的 Figma 子节点“${node.name}”含有手工组件，已停止导入。`);
         }
     }
     let removed = 0;
@@ -437,9 +444,11 @@ function mergePreservedMappings(
     importRoot: any,
     existingMap: Record<string, string>,
     currentMap: Record<string, string>,
+    emptyNodeUuids: ReadonlySet<string>,
 ): void {
     for (const [figmaId, uuid] of Object.entries(existingMap)) {
-        if (figmaId === '__root__' || currentMap[figmaId]) {
+        // Do not resurrect aliases of children formerly folded into an empty node.
+        if (figmaId === '__root__' || currentMap[figmaId] || emptyNodeUuids.has(uuid)) {
             continue;
         }
         if (findByUuid(importRoot, uuid)) {
@@ -481,8 +490,9 @@ function removeGeneratedComponents(
     preserved: Set<any>,
     renderClasses: any[],
     removableFileIds?: Set<string>,
+    waitForAll = false,
 ): boolean {
-    let removedRenderComponent = false;
+    let needsWait = false;
     for (const type of classes) {
         if (preserved.has(type)) {
             continue;
@@ -500,13 +510,13 @@ function removeGeneratedComponents(
                     continue;
                 }
             }
-            if (renderClasses.some((renderType) => component instanceof renderType)) {
-                removedRenderComponent = true;
+            if (waitForAll || renderClasses.some((renderType) => component instanceof renderType)) {
+                needsWait = true;
             }
             node.removeComponent(component);
         }
     }
-    return removedRenderComponent;
+    return needsWait;
 }
 
 async function removeObsoleteLabelOutline(node: any, cc: any): Promise<void> {
@@ -1873,11 +1883,12 @@ export const methods = {
         if (!scene) {
             throw new Error('当前没有打开的场景。');
         }
+        const roots = payload.roots.map((root) => normalizeSceneSpec(root));
         const prefabContext = payload.prefabContext;
         const directPrefabNodes = new Set<any>();
         let prefabRoot: any | null = null;
         if (prefabContext) {
-            if (payload.roots.some((root) => root.prefabFitToFrame && root.prefab)) {
+            if (roots.some((root) => root.prefabFitToFrame && root.prefab)) {
                 throw new Error('公共 List 预制体可替换界面内的节点。请保留作为输出 Prefab 的 Frame 根节点。');
             }
             const state = prefabEditingState(prefabContext.prefabUuid, prefabContext.rootFileId);
@@ -1930,7 +1941,6 @@ export const methods = {
                 });
             });
         }
-        const roots = payload.roots.map((root) => normalizeSceneSpec(root));
         if (prefabContext && roots.length !== 1) {
             throw new Error('Prefab 增量同步只允许一个 Figma Frame 根节点。');
         }
@@ -2035,6 +2045,7 @@ export const methods = {
         // those IDs still point at the same old UUID. Claim each reusable node
         // once per build so a child can never reuse (and reparent) its parent.
         const claimedNodeUuids = new Set<string>();
+        const emptyNodeUuids = new Set<string>();
         const replacedSceneNodes = new Set<any>();
         const build = async (
             spec: SceneNodeSpec,
@@ -2215,24 +2226,35 @@ export const methods = {
                         }
                     }
                 }
-                // The carrier belongs to Figma; the linked instance is an opaque child.
+            } else if (ownedPrefabAttachment(node)) {
+                await configurePrefabAttachment(node, undefined, scene);
+            }
+
+            if (spec.prefab || spec.action === 'empty') {
+                // Both carriers and empty nodes drop the previous Figma visual.
+                // Empty nodes also need deferred Layout/Button/opacity removal to
+                // finish before we capture the final geometry and ownership IDs.
                 removeObsoleteScrollHelpers(node, { ...spec, kind: 'node' }, cc, prefabOwnershipGuard);
                 await removeObsoleteLabelOutline(node, cc);
                 if (removeGeneratedComponents(node, generatedClasses, new Set(),
-                    [Graphics, Sprite, Label, RichText], prefabContext ? previousManagedComponents : undefined)) {
+                    [Graphics, Sprite, Label, RichText], prefabContext ? previousManagedComponents : undefined,
+                    spec.action === 'empty')) {
                     await waitForDeferredComponentRemoval();
                 }
                 removeGeneratedBackground(node, prefabOwnershipGuard);
                 removeGeneratedTiledNodes(node, prefabOwnershipGuard);
                 removeGeneratedOverflowVisual(node, prefabOwnershipGuard);
-                configureOpacity(node, spec, cc);
+                if (spec.action === 'empty') {
+                    emptyNodeUuids.add(node.uuid);
+                    configureGeometry(node, spec, payload.scale, cc);
+                } else {
+                    configureOpacity(node, spec, cc);
+                }
                 completedNodes += 1;
                 emitSceneProgress(payload, completedNodes / totalNodes,
                     `构建节点 ${completedNodes}/${totalNodes} · ${spec.name}`);
                 return node;
             }
-            if (ownedPrefabAttachment(node)) await configurePrefabAttachment(node, undefined, scene);
-
             if (spec.action !== 'transform') {
                 removeObsoleteScrollHelpers(node, spec, cc, prefabOwnershipGuard);
                 await removeObsoleteLabelOutline(node, cc);
@@ -2425,7 +2447,7 @@ export const methods = {
                     }
                     removeMappedNodeTree(stale, stale.parent, staleTransitionUuids, cc);
                 }
-                mergePreservedMappings(importRoot, payload.existingMap, nodeMap);
+                mergePreservedMappings(importRoot, payload.existingMap, nodeMap, emptyNodeUuids);
             }
         } catch (error) {
             if (!reusedImportRoot && importRoot) {

@@ -8,6 +8,7 @@ import {
 import type { DocumentSession, FigmaNode, SpriteAssetSpec } from '../types';
 import { normalizeCocosUuid } from '../roundtrip/uuid';
 import { analyzeSliceGrid } from '../figma/slicing';
+import { readFigmaDataBytes } from './figma-data';
 
 const digest = (data: Buffer) => createHash('sha256').update(data).digest('hex');
 type Request = (method: string, ...args: any[]) => Promise<any>;
@@ -16,9 +17,21 @@ interface RecordedAsset {
     before?: string;
     hash?: string;
     metaHash?: string;
+    figmaDataHash?: string;
     imageUuid?: string;
     relatedUuids?: string[];
     path?: string;
+}
+
+// An absent record is part of the snapshot too. A new binding can appear
+// without changing either the image or its native Creator metadata.
+async function verifiedImageBinding(record: RecordedAsset): Promise<Buffer | undefined> {
+    if (!record.imageUuid) throw new Error('无法核实图片 UUID。');
+    const bytes = await readFigmaDataBytes(Editor.Project.path, 'images', record.imageUuid);
+    if ((bytes && digest(bytes)) !== record.figmaDataHash) {
+        throw new Error('图片的 Figma 来源记录已变化，请重新导入后再处理。');
+    }
+    return bytes;
 }
 
 async function assetPath(url: string): Promise<string> {
@@ -158,6 +171,8 @@ export class ImportReviewService {
                         record.hash = digest(data);
                         record.metaHash = digest(meta);
                         record.imageUuid = info.uuid;
+                        const figmaData = await readFigmaDataBytes(Editor.Project.path, 'images', info.uuid);
+                        record.figmaDataHash = figmaData && digest(figmaData);
                         const parsedMeta = JSON.parse(meta.toString('utf8'));
                         record.relatedUuids = [info.uuid, asset.uuid, ...Object.values(parsedMeta.subMetas ?? {})
                             .map((item: any) => item.uuid).filter((uuid): uuid is string => typeof uuid === 'string')];
@@ -261,7 +276,7 @@ export class ImportReviewService {
             const target = await this.assetRequest('query-asset-info', review.after.targetUuid);
             if (!target?.url || !/\.(prefab|scene)$/.test(target.url)) throw new Error('目标场景/预制体尚未保存，无法安全删除资源。');
             const backupFolder = join(Editor.Project.path, 'temp', 'figma-importer', 'review-backups', id);
-            const staged: Array<{ asset: ReviewAsset; data: Buffer; meta: Buffer }> = [];
+            const staged: Array<{ asset: ReviewAsset; data: Buffer; meta: Buffer; figmaData?: Buffer }> = [];
             for (const asset of selected) {
                 const record = recorder.records.get(asset.url)!;
                 const path = await assetPath(asset.url);
@@ -270,7 +285,7 @@ export class ImportReviewService {
                 if (path !== record.path || digest(data) !== record.hash || digest(meta) !== record.metaHash
                     || info?.uuid !== record.imageUuid) throw new Error(`“${asset.name}”已被修改或替换，请重新导入后再处理。`);
                 await this.assertUsers(recorder, asset, review.after.targetUuid);
-                staged.push({ asset, data, meta });
+                staged.push({ asset, data, meta, figmaData: await verifiedImageBinding(record) });
             }
             // Persist the complete pre-cleanup scene (including a non-auto-saved import)
             // so the recovery target contains exactly the imported node tree.
@@ -282,11 +297,16 @@ export class ImportReviewService {
             const targetData = await readFile(await assetPath(target.url));
             await writeFile(join(backupFolder, 'target-before.json'), targetData);
             for (let i = 0; i < staged.length; i++) {
-                await writeFile(join(backupFolder, `${i}.image`), staged[i].data);
-                await writeFile(join(backupFolder, `${i}.meta`), staged[i].meta);
+                const { data, meta, figmaData } = staged[i];
+                await writeFile(join(backupFolder, `${i}.image`), data);
+                await writeFile(join(backupFolder, `${i}.meta`), meta);
+                if (figmaData) await writeFile(join(backupFolder, `${i}.figma-data.json`), figmaData);
             }
             await writeFile(join(backupFolder, 'manifest.json'), JSON.stringify({ targetUrl: target.url,
-                assets: staged.map(({ asset }, i) => ({ url: asset.url, uuid: asset.uuid, image: `${i}.image`, meta: `${i}.meta` })) }, null, 2));
+                assets: staged.map(({ asset, figmaData }, i) => ({
+                    url: asset.url, uuid: asset.uuid, image: `${i}.image`, meta: `${i}.meta`,
+                    ...(figmaData ? { imageUuid: recorder.records.get(asset.url)!.imageUuid, figmaData: `${i}.figma-data.json` } : {}),
+                })) }, null, 2));
             review.backupFolder = backupFolder;
             await this.sceneRequest('snapshot');
             detached = true;
@@ -323,6 +343,7 @@ export class ImportReviewService {
                     }
                     if (containsReference(JSON.parse((await readFile(targetPath)).toString('utf8')))) throw new Error('目标文件重新引用了待删除资源');
                     await this.assertUsers(recorder, asset, target.uuid);
+                    await verifiedImageBinding(record);
                     await this.assetRequest('delete-asset', asset.url);
                     if (await this.assetRequest('query-asset-info', asset.url)) throw new Error('资源仍存在');
                     asset.state = 'deleted';

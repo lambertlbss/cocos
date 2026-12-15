@@ -79,13 +79,26 @@ test('collector honors hidden and ignored ancestors and only takes the outermost
     assert.equal(outer.children[0], nested, 'collection never prunes the original source tree');
 });
 
-test('collector lets a node own prefab parameter win over its render or transform action, except ignore', () => {
-    const nodes = ['render', 'transform', 'ignore'].map((action) => reference(action, 'Asset'));
+test('collector lets a node own prefab parameter win over render or transform, except ignore and empty', () => {
+    const nodes = ['render', 'transform', 'ignore', 'empty'].map((action) => reference(action, 'Asset'));
     const found = collectPrefabReferences(nodes, (node) => ({ action: node.id, kind: 'sprite', nineSlice: true }));
     assert.deepEqual(found.map((node) => node.id), ['render', 'transform']);
     assert.deepEqual(collectPrefabReferences([reference('blank', '  ')], () => ({
         action: 'generate', kind: 'node', nineSlice: false,
     })), []);
+});
+
+test('an empty node skips its own catalog binding and all nested Prefab preflight without hiding siblings', () => {
+    const empty = { ...reference('empty', 'Missing', [reference('nested', 'AlsoMissing')]),
+        prefabPath: 'db://assets/Missing.prefab' };
+    const parent = reference('parent', undefined, [empty, reference('valid', 'Valid')]);
+    const visited = [];
+    const found = collectPrefabReferences([parent], (node) => {
+        visited.push(node.id);
+        return { action: node.id === 'empty' ? 'empty' : 'generate', kind: 'node', nineSlice: false };
+    });
+    assert.deepEqual(visited, ['parent', 'empty', 'valid']);
+    assert.deepEqual(found.map((node) => node.id), ['valid']);
 });
 
 test('recursively finds a uniquely named prefab and binds each Figma ID without modifying source assets', async (t) => {

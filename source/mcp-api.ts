@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'crypto';
 import { isAbsolute } from 'path';
-import { normalizeImportAction } from './import-actions';
+import { isImportAction, isNodeOverrideKind, normalizeImportAction } from './import-actions';
 import { parseFigmaSource } from './figma/url';
 import { sanitizeNodeName } from './node-name';
 import { commonListPrefabForUrl } from './common-list';
@@ -16,7 +16,6 @@ import type {
     ImportOverride,
     ImportRequest,
     ImportSettings,
-    NodeKind,
     TreeNodeDto,
 } from './types';
 
@@ -103,18 +102,6 @@ export interface IndexedTreeNode {
     path: string[];
 }
 
-const IMPORT_ACTIONS = new Set<ImportAction>(['ignore', 'generate', 'render', 'transform']);
-const NODE_KINDS = new Set<NodeKind>([
-    'auto',
-    'node',
-    'sprite',
-    'label',
-    'richText',
-    'button',
-    'scrollView',
-    'layout',
-    'commonList',
-]);
 
 function record(value: unknown): Record<string, unknown> {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -234,7 +221,7 @@ function defaultOverride(node: TreeNodeDto): ImportOverride {
     return {
         id: node.id,
         action: smartActionForNode(node),
-        kind: node.kind,
+        kind: isNodeOverrideKind(node.kind) ? node.kind : 'auto',
         nineSlice: node.patchCandidate,
         explicit: false,
         ...(node.commonListPrefab ? { commonListPrefab: node.commonListPrefab } : {}),
@@ -265,13 +252,14 @@ function resolvedNodePreview(document: PluginDocumentDto, settings: ImportSettin
             listSelections.set(node.id, selection.url);
         }
     }
-    const preview = applyCommonListPreview(document.tree, preferredActions, listSelections, explicitIds);
+    const preview = applyCommonListPreview(document.tree, preferredActions, listSelections, explicitIds,
+        settings.importHiddenLayers !== false);
     const all = indexTree(preview.tree);
     const forcedRenderIds = new Set<string>();
     for (const { node } of all) {
         const current = saved.get(node.id);
         const nineSlice = current?.explicit === true ? current.nineSlice : node.patchCandidate;
-        if (nineSlice && node.patchCandidate) forcedRenderIds.add(node.id);
+        if (nineSlice && node.patchCandidate && preferredActions.get(node.id) !== 'empty') forcedRenderIds.add(node.id);
     }
     const effective = resolveEffectiveActions(preview.tree, preview.preferredActions, forcedRenderIds,
         explicitIds, renamedIds, settings.importHiddenLayers !== false);
@@ -292,8 +280,8 @@ function resolvedImportOverrides(document: PluginDocumentDto, settings: ImportSe
         return {
             id: node.id,
             action,
-            kind,
-            nineSlice: commonListPrefab && action === 'generate' && kind === 'commonList'
+            kind: action === 'empty' ? 'node' : kind,
+            nineSlice: action === 'empty' || (commonListPrefab && action === 'generate' && kind === 'commonList')
                 ? false : current?.explicit === true ? current.nineSlice : node.patchCandidate,
             explicit: current?.explicit === true,
             ...(current?.name ? { name: current.name } : {}),
@@ -468,7 +456,7 @@ export class FigmaImporterMcpApi {
             if (types && !types.includes(item.node.type)) return false;
             if (actions && !actions.includes(action)) return false;
             if (kinds && !kinds.includes(kind)) return false;
-            if (warningOnly && !item.node.warning) return false;
+            if (warningOnly && (action === 'empty' || !item.node.warning)) return false;
             return true;
         });
         const queryHash = stableHash({
@@ -501,7 +489,7 @@ export class FigmaImporterMcpApi {
             const action = effective.actions.get(item.node.id) ?? preferredAction;
             const commonListPrefab = selectedCommonList(item.node, saved);
             const configuredKind = saved?.explicit === true ? saved.kind : item.node.kind;
-            const nineSlice = commonListPrefab && action === 'generate' && configuredKind === 'commonList'
+            const nineSlice = action === 'empty' || (commonListPrefab && action === 'generate' && configuredKind === 'commonList')
                 ? false : saved?.explicit === true ? saved.nineSlice : item.node.patchCandidate;
             return {
                 nodeId: item.node.id,
@@ -529,9 +517,9 @@ export class FigmaImporterMcpApi {
                 suppressed: effective.suppressed.has(item.node.id),
                 patchCandidate: item.node.patchCandidate,
                 sliceMode: item.node.sliceMode,
-                reason: saved?.explicit === true ? 'user-override' : item.node.reason,
+                reason: action === 'empty' ? 'empty-node' : saved?.explicit === true ? 'user-override' : item.node.reason,
                 fold: saved?.explicit === true || Boolean(saved?.name) ? undefined : item.node.fold,
-                warning: item.node.warning,
+                warning: action === 'empty' ? undefined : item.node.warning,
                 ...(commonListPrefab ? { commonListPrefab } : {}),
             };
         });
@@ -734,13 +722,13 @@ export class FigmaImporterMcpApi {
             const current = { ...(saved.get(nodeId) ?? defaultOverride(node)) };
             let strategyChanged = false;
             if (item.action !== undefined) {
-                if (!IMPORT_ACTIONS.has(item.action as ImportAction)) throw new McpBridgeError('INVALID_REQUEST', `节点 ${nodeId} 的 action 无效。`);
-                current.action = item.action as ImportAction;
+                if (!isImportAction(item.action)) throw new McpBridgeError('INVALID_REQUEST', `节点 ${nodeId} 的 action 无效。`);
+                current.action = item.action;
                 strategyChanged = true;
             }
             if (item.kind !== undefined) {
-                if (!NODE_KINDS.has(item.kind as NodeKind)) throw new McpBridgeError('INVALID_REQUEST', `节点 ${nodeId} 的 kind 无效。`);
-                current.kind = item.kind as NodeKind;
+                if (!isNodeOverrideKind(item.kind)) throw new McpBridgeError('INVALID_REQUEST', `节点 ${nodeId} 的 kind 无效。`);
+                current.kind = item.kind;
                 strategyChanged = true;
             }
             if (item.nineSlice !== undefined) {
@@ -788,6 +776,7 @@ export class FigmaImporterMcpApi {
             if (!strategyChanged && item.name === undefined) {
                 throw new McpBridgeError('INVALID_REQUEST', `节点 ${nodeId} 没有提供任何修改。`);
             }
+            if (current.action === 'empty') current.nineSlice = false;
             if (strategyChanged) current.explicit = true;
             values.push(current);
         }

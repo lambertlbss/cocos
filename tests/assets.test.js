@@ -2,12 +2,14 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const { mkdir, mkdtemp, readFile, rm, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { dirname, join, resolve } = require('node:path');
 const Module = require('node:module');
 const { PNG } = require('pngjs');
 const { compactSlicePng, writeSlicedPng } = require('../dist/importer/sliced-png');
+const figmaData = require('../dist/importer/figma-data');
 const {
     AssetWriter,
     detectImageExtension,
@@ -474,7 +476,17 @@ async function withAssetDatabase(run) {
     const hiddenUrls = new Set();
     const calls = [];
     let sequence = 0;
-    let rejectIdentity = false;
+    const writeData = figmaData.writeFigmaData;
+    const failIdentity = () => {
+        figmaData.writeFigmaData = async (project, kind, uuid, record) => {
+            if (kind === 'images' && !record.pending) {
+                figmaData.writeFigmaData = writeData;
+                throw new Error('interrupted identity commit');
+            }
+            return writeData(project, kind, uuid, record);
+        };
+    };
+    const savedIdentity = (url) => figmaData.readFigmaData(root, 'images', entries.get(url).info.uuid);
     let rejectBorders = false;
     const previous = global.Editor;
     const diskPath = (url) => join(root, url.slice('db://'.length));
@@ -516,16 +528,16 @@ async function withAssetDatabase(run) {
                 && ['borderLeft', 'borderRight', 'borderTop', 'borderBottom'].some((side) => item.userData?.[side] > 0))) {
                 throw new Error('Cocos refused sliced borders');
             }
-            if (rejectIdentity && meta.userData?.figmaImporter && !meta.userData.figmaImporter.pending) {
-                rejectIdentity = false; throw new Error('interrupted identity commit');
-            }
+            assert.deepEqual(meta.userData?.figmaImporter, entry.meta.userData?.figmaImporter,
+                'Creator SpriteFrame settings must never add or alter private importer data in Meta');
             entry.meta = meta;
             await writeFile(`${diskPath(entry.info.url)}.meta`, JSON.stringify(meta));
         }
     } } };
-    try { await run({ root, entries, calls, hiddenUrls, add, diskPath, failIdentity: () => { rejectIdentity = true; },
+    try { await run({ root, entries, calls, hiddenUrls, add, diskPath, failIdentity, savedIdentity,
         failBorders: () => { rejectBorders = true; } }); }
     finally {
+        figmaData.writeFigmaData = writeData;
         global.Editor = previous;
         assert.equal(resolve(root).startsWith(resolve(tmpdir())), true);
         await rm(root, { recursive: true, force: true });
@@ -533,7 +545,7 @@ async function withAssetDatabase(run) {
 }
 
 test('resource import is idempotent across writers and preserves persisted UUID/source identity', async () => {
-    await withAssetDatabase(async ({ entries, calls }) => {
+    await withAssetDatabase(async ({ entries, calls, savedIdentity }) => {
         const url = 'db://assets/imported/icon.png';
         const sourceKey = 'file-a:15:193:raster:1';
         const firstWriter = new AssetWriter('imported');
@@ -548,9 +560,56 @@ test('resource import is idempotent across writers and preserves persisted UUID/
         assert.equal(calls.filter(([method]) => method === 'save-asset').length, 0);
         const meta = entries.get(url).meta;
         assert.equal(meta.userData.custom, 'preserve-me');
-        assert.equal(Object.keys(meta.userData.figmaImporter.sources).length, 1);
-        assert.equal(JSON.stringify(meta).includes(sourceKey), false, 'persist hashes, not raw source IDs');
+        assert.equal(calls.some(([method]) => method === 'save-asset-meta'), false);
+        assert.equal(meta.userData.figmaImporter, undefined);
+        const identity = await savedIdentity(url);
+        assert.equal(Object.keys(identity.sources).length, 1);
+        assert.equal(JSON.stringify(identity).includes(sourceKey), false, 'persist hashes, not raw source IDs');
         assert.equal(secondWriter.events.at(-1).action, 'reused');
+    });
+});
+
+test('a verified legacy tiled source migrates on use, leaving Meta intact and preferring later standalone updates', async () => {
+    await withAssetDatabase(async ({ add, calls, diskPath, savedIdentity }) => {
+        const url = 'db://assets/imported/tile.png';
+        const sourceKey = 'legacy:file:tile';
+        const hash = (value) => createHash('sha256').update(value).digest('hex');
+        const legacy = { version: 1, contentHash: hash('old'), inputHash: hash('old'),
+            config: '["tiled"]', sources: { [hash(sourceKey)]: 123 } };
+        const { meta } = await add(url, Buffer.from('old'), { packable: false }, legacy);
+        const original = await readFile(`${diskPath(url)}.meta`);
+        const writer = new AssetWriter('imported');
+        assert.equal(await writer.existingForSource('unrelated'), null);
+        assert.equal(await savedIdentity(url), undefined, 'scanning alone must not migrate the whole project');
+        const first = await writer.existingForSource(sourceKey, { tiled: true });
+        assert.equal(first.uuid, meta.subMetas.frame.uuid);
+        assert.deepEqual(await savedIdentity(url), legacy);
+        const updated = await new AssetWriter('imported').resolve(url, Buffer.from('new'), { sourceKey, tiled: true });
+        assert.equal(updated.uuid, first.uuid);
+        assert.equal((await savedIdentity(url)).contentHash, hash('new'));
+        assert.equal((await new AssetWriter('imported').existingForSource(sourceKey, { tiled: true })).uuid, first.uuid);
+        assert.deepEqual(await readFile(`${diskPath(url)}.meta`), original);
+        assert.equal(calls.some(([method]) => method === 'save-asset-meta'), false);
+    });
+});
+
+test('invalid standalone image records block writes instead of falling back to stale legacy data', async () => {
+    await withAssetDatabase(async ({ root, add, diskPath, calls }) => {
+        const url = 'db://assets/imported/held.png';
+        const sourceKey = 'legacy:held';
+        const hash = (value) => createHash('sha256').update(value).digest('hex');
+        const legacy = { version: 1, contentHash: hash('original'), inputHash: hash('original'),
+            config: '["sprite",0,0,0,0]', sources: { [hash(sourceKey)]: 123 } };
+        const { info } = await add(url, Buffer.from('original'), {}, legacy);
+        await figmaData.writeFigmaData(root, 'images', info.uuid, { ...legacy, pending: { sourceKey: 'unhashed' } });
+        const path = figmaData.figmaDataPath(root, 'images', info.uuid);
+        const before = await readFile(path);
+        const writer = new AssetWriter('imported');
+        await assert.rejects(writer.existingForSource(sourceKey), /图片来源记录已损坏/);
+        await assert.rejects(writer.resolve(url, Buffer.from('changed'), { sourceKey }), /图片来源记录已损坏/);
+        assert.equal(await readFile(diskPath(url), 'utf8'), 'original');
+        assert.deepEqual(await readFile(path), before);
+        assert.equal(calls.some(([method]) => method.startsWith('save-')), false);
     });
 });
 
@@ -590,7 +649,7 @@ test('same name with different contents or slice borders gets isolated stable va
 });
 
 test('concurrent imports share one creation and both persistent source bindings', async () => {
-    await withAssetDatabase(async ({ entries, calls }) => {
+    await withAssetDatabase(async ({ entries, calls, savedIdentity }) => {
         const url = 'db://assets/imported/icon.png';
         const [a, b] = await Promise.all([
             new AssetWriter('imported').resolve(url, Buffer.from('pixels'), { sourceKey: 'file:1' }),
@@ -599,7 +658,8 @@ test('concurrent imports share one creation and both persistent source bindings'
         assert.equal(a.uuid, b.uuid);
         assert.equal(entries.size, 1);
         assert.equal(calls.filter(([method]) => method === 'create-asset').length, 1);
-        assert.equal(Object.keys(entries.get(url).meta.userData.figmaImporter.sources).length, 2);
+        assert.equal(entries.get(url).meta.userData.figmaImporter, undefined);
+        assert.equal(Object.keys((await savedIdentity(url)).sources).length, 2);
     });
 });
 
@@ -729,19 +789,20 @@ test('an exclusive source changing from sliced to ordinary keeps UUID and clears
 });
 
 test('interrupted exclusive source updates retry in place and clear their pending journal', async () => {
-    await withAssetDatabase(async ({ entries, calls, failIdentity, diskPath }) => {
+    await withAssetDatabase(async ({ entries, calls, failIdentity, diskPath, savedIdentity }) => {
         const url = 'db://assets/imported/icon.png';
         const sourceKey = 'file:1';
         const original = await new AssetWriter('imported').resolve(url, Buffer.from('v1'), { sourceKey });
         failIdentity();
         await assert.rejects(new AssetWriter('imported').resolve(url, Buffer.from('v2'), { sourceKey, refresh: true }), /interrupted identity commit/);
-        assert.ok(entries.get(url).meta.userData.figmaImporter.pending);
+        assert.ok((await savedIdentity(url)).pending);
+        assert.equal(entries.get(url).meta.userData.figmaImporter, undefined);
         assert.equal((await readFile(diskPath(url))).toString(), 'v2');
         const writer = new AssetWriter('imported');
         assert.equal(await writer.existingForSource(sourceKey), null, 'pending updates must never be reused as successful imports');
         const retried = await writer.resolve(url, Buffer.from('v2'), { sourceKey });
         assert.equal(retried.uuid, original.uuid);
-        assert.equal(entries.get(url).meta.userData.figmaImporter.pending, undefined);
+        assert.equal((await savedIdentity(url)).pending, undefined);
         assert.equal(calls.filter(([method]) => method === 'create-asset').length, 1);
     });
 });
@@ -784,7 +845,7 @@ test('PNG to JPG conversion never overwrites an incompatible legacy JPG or redir
 });
 
 test('repeated sliced metadata failures restore full PNG through real resolve without new assets or UUID changes', async () => {
-    await withAssetDatabase(async ({ entries, calls, diskPath, failBorders }) => {
+    await withAssetDatabase(async ({ entries, calls, diskPath, failBorders, savedIdentity }) => {
         const url = 'db://assets/imported/panel.png';
         const sourceKey = 'file:panel:sliced';
         const analysis = { mode: 'nine', borders: { left: 3, right: 4, top: 2, bottom: 3 } };
@@ -816,7 +877,8 @@ test('repeated sliced metadata failures restore full PNG through real resolve wi
         assert.equal(results[1].url, results[0].url);
         assert.equal(entries.size, 1);
         assert.equal(calls.filter(([method]) => method === 'create-asset').length, 1);
-        assert.equal(entries.get(results[1].url).meta.userData.figmaImporter.pending, undefined);
-        assert.equal(entries.get(results[1].url).meta.userData.figmaImporter.config, '["sprite",0,0,0,0]');
+        const identity = await savedIdentity(results[1].url);
+        assert.equal(identity.pending, undefined);
+        assert.equal(identity.config, '["sprite",0,0,0,0]');
     });
 });

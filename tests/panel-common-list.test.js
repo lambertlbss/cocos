@@ -34,8 +34,8 @@ test('common List preview preserves the source and opens automatic ancestors whi
     assert.ok(effective.suppressed.has('inside'));
 });
 
-test('explicit ancestor raster boundaries and ignore prevent nested common List activation', () => {
-    for (const action of ['render', 'transform', 'ignore']) {
+test('explicit terminal strategies prevent nested common List activation', () => {
+    for (const action of ['render', 'transform', 'ignore', 'empty']) {
         const tree = fixture();
         const preferred = new Map([['wrapper', action], ['list', 'generate']]);
         const preview = applyCommonListPreview(tree, preferred,
@@ -45,8 +45,8 @@ test('explicit ancestor raster boundaries and ignore prevent nested common List 
     }
 });
 
-test('remembered common List choices follow explicit PNG, update and ignore without becoming active', () => {
-    for (const action of ['render', 'transform', 'ignore']) {
+test('remembered common List choices follow explicit non-generate actions without becoming active', () => {
+    for (const action of ['render', 'transform', 'ignore', 'empty']) {
         const tree = fixture();
         tree[0].children[0].children[0].patchCandidate = false;
         const preferred = new Map([['wrapper', 'generate'], ['list', action]]);
@@ -55,10 +55,27 @@ test('remembered common List choices follow explicit PNG, update and ignore with
         const list = preview.tree[0].children[0].children[0];
         assert.equal(preview.selectedIds.size, 0);
         assert.equal(list.commonListPrefab, COMMON_LIST_PREFABS[0].url);
-        assert.deepEqual(actionOptionsForNode(list).map(([value]) => value), ['ignore', 'generate', 'render', 'transform']);
+        assert.deepEqual(actionOptionsForNode(list).map(([value]) => value), ['ignore', 'generate', 'render', 'transform', 'empty']);
         assert.equal(resolveEffectiveActions(preview.tree, preview.preferredActions).actions.get('list'), action);
         assert.equal(effectiveKindForNode(list, 'commonList', action), action === 'render' ? 'sprite' : 'node');
         assert.doesNotMatch(strategySummaryForNode(list).strategy ?? '', /公共 List/);
     }
     assert.deepEqual(kindOptionsForAction('render').map(([value]) => value), ['sprite', 'button']);
+});
+
+test('an empty descendant opens automatic image and slice wrappers, unless hidden or explicitly suppressed', () => {
+    const tree = fixture();
+    const wrapper = tree[0].children[0];
+    wrapper.reason = 'manual-export';
+    const preferred = new Map([['wrapper', 'render'], ['list', 'render'], ['inside', 'empty']]);
+    const resolve = (explicit, includeHidden = true) => {
+        const ids = new Set(['inside', ...explicit]);
+        const preview = applyCommonListPreview(tree, preferred, new Map(), ids, includeHidden);
+        return resolveEffectiveActions(preview.tree, preview.preferredActions, new Set(), ids, new Set(), includeHidden).actions;
+    };
+    assert.deepEqual([...resolve([]).values()], ['generate', 'generate', 'generate', 'empty']);
+    assert.equal(wrapper.children[0].patchCandidate, true);
+    assert.deepEqual([...resolve(['wrapper']).values()], ['generate', 'render', 'ignore', 'ignore']);
+    wrapper.children[0].children[0].visible = false;
+    assert.deepEqual([...resolve([], false).values()], ['generate', 'render', 'ignore', 'ignore']);
 });

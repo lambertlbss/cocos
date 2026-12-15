@@ -200,6 +200,7 @@ export function recordPrefabSyncCapture(
     };
 }
 
+/** Read-only compatibility with Prefabs imported before 1.0.78. */
 export function readPrefabSyncRecord(meta: unknown): PrefabSyncRecord | null {
     if (!meta || typeof meta !== 'object') {
         return null;
@@ -209,9 +210,10 @@ export function readPrefabSyncRecord(meta: unknown): PrefabSyncRecord | null {
         return null;
     }
     const raw = (userData as Record<string, unknown>).figmaImporter;
-    if (raw === undefined) {
-        return null;
-    }
+    return raw === undefined ? null : parsePrefabSyncRecord(raw);
+}
+
+export function parsePrefabSyncRecord(raw: unknown): PrefabSyncRecord {
     if (!raw || typeof raw !== 'object') {
         throw new Error('Prefab 的 figmaImporter 来源记录已损坏。');
     }
@@ -252,22 +254,6 @@ export function readPrefabSyncRecord(meta: unknown): PrefabSyncRecord | null {
         ),
         managedHelperFileIds: sortedUniqueFileIds(value.managedHelperFileIds, 'managedHelperFileIds'),
         ...(prefabInstances ? { prefabInstances } : {}),
-    };
-}
-
-export function mergePrefabSyncRecord(meta: unknown, record: PrefabSyncRecord): Record<string, unknown> {
-    const source = meta && typeof meta === 'object'
-        ? meta as Record<string, unknown>
-        : {};
-    const userData = source.userData && typeof source.userData === 'object'
-        ? source.userData as Record<string, unknown>
-        : {};
-    return {
-        ...source,
-        userData: {
-            ...userData,
-            figmaImporter: record,
-        },
     };
 }
 

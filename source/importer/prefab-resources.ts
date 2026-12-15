@@ -28,10 +28,10 @@ export function collectPrefabReferences(
 ): FigmaNode[] {
     const result: FigmaNode[] = [];
     const visit = (node: FigmaNode): void => {
-        const action = decision(node).action;
-        if (action === 'ignore' || (!importHiddenLayers && node.visible === false)) return;
+        const { action, nineSlice } = decision(node);
+        if (action === 'ignore' || action === 'empty' || (!importHiddenLayers && node.visible === false)) return;
         if (node.prefabName?.trim() || node.prefabPath !== undefined) { result.push(node); return; }
-        if (action === 'render' || action === 'transform' || decision(node).nineSlice) return;
+        if (action === 'render' || action === 'transform' || nineSlice) return;
         node.children.forEach(visit);
     };
     roots.forEach(visit);

@@ -7,7 +7,7 @@ import type { BatchFrameItem, BatchImportItemResult, BatchImportResult, BatchPro
 import { sanitizeAssetName } from '../../importer/assets';
 import type { ImportReview } from '../../import-review-model';
 import { findFontAsset, type FontAssetOption } from '../../importer/fonts';
-import { normalizeImportAction } from '../../import-actions';
+import { isNodeOverrideKind, normalizeImportAction } from '../../import-actions';
 import { sanitizeNodeName } from '../../node-name';
 import { normalizeFigmaSliceDecision } from '../../figma/import-planner';
 import { hiddenLayerIds } from '../../import-visibility';
@@ -24,13 +24,14 @@ import {
     smartActionForNode,
     strategySummaryForNode,
 } from './model';
-import type {
-    ImportAction,
-    ImportOverride,
-    ImportSettings,
-    NodeKind,
-    ProgressEvent,
-    TreeNodeDto,
+import {
+    DEFAULT_SETTINGS,
+    type ImportAction,
+    type ImportOverride,
+    type ImportSettings,
+    type NodeKind,
+    type ProgressEvent,
+    type TreeNodeDto,
 } from '../../types';
 
 interface DocumentDto {
@@ -118,19 +119,7 @@ let batchRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
 
 const state: PanelState = {
     document: null,
-    settings: {
-        sourceUrl: '',
-        assetFolder: 'figma-importer',
-        prefabFolder: 'figma-importer/prefabs',
-        localResourceFolders: [],
-        localResourceFolder: '',
-        scale: 1,
-        updateExisting: true,
-        refreshAssets: false,
-        autoSave: false,
-        importHiddenLayers: true,
-        fontMap: {},
-    },
+    settings: { ...DEFAULT_SETTINGS, localResourceFolders: [], fontMap: {} },
     preferredActions: new Map(),
     actions: new Map(),
     kinds: new Map(),
@@ -192,7 +181,8 @@ function initialFrameEditor(document: DocumentDto): FrameEditorState {
             const commonList = commonListPrefabForUrl(override.commonListPrefab);
             if (commonList) editor.commonListPrefabs.set(node.id, commonList.url);
             editor.preferredActions.set(node.id, safeAction(node, override.action, override.kind === 'commonList' && Boolean(commonList)));
-            editor.kinds.set(node.id, commonList && override.action !== 'generate' ? 'commonList' : override.kind);
+            editor.kinds.set(node.id, commonList && override.action !== 'generate' ? 'commonList'
+                : override.action === 'empty' ? node.kind : override.kind);
             if (override.action === 'render') editor.renderKinds.set(node.id, override.kind === 'button' ? 'button' : 'sprite');
             if (node.patchCandidate) editor.patches.add(node.id); else editor.patches.delete(node.id);
             editor.explicitIds.add(node.id); editor.preset = undefined;
@@ -453,7 +443,8 @@ async function activateFrame(id: string, navigate = false): Promise<void> {
         element('#preview-meta').textContent = '选择节点查看预览';
         renderTree();
         element('#tree').scrollTop = entry.editor?.treeScroll ?? 0;
-        root().querySelectorAll<HTMLElement>('[data-preset]').forEach((button) => button.classList.toggle('active', button.dataset.preset === (entry.editor?.preset ?? 'smart')));
+        const preset = entry.editor ? entry.editor.preset : state.explicitIds.size ? undefined : 'smart';
+        root().querySelectorAll<HTMLElement>('[data-preset]').forEach((button) => button.classList.toggle('active', button.dataset.preset === preset));
         renderFontMap();
     } catch (error) {
         activeBatchId = oldId; Object.assign(state, oldEditor);
@@ -656,7 +647,8 @@ function initializeDocument(document: DocumentDto, navigate = true): void {
         if (override.explicit === true) {
             const commonList = commonListPrefabForUrl(override.commonListPrefab);
             if (commonList) state.commonListPrefabs.set(node.id, commonList.url);
-            state.kinds.set(node.id, commonList && override.action !== 'generate' ? 'commonList' : override.kind);
+            state.kinds.set(node.id, commonList && override.action !== 'generate' ? 'commonList'
+                : override.action === 'empty' ? node.kind : override.kind);
             state.preferredActions.set(node.id, safeAction(node, override.action, override.kind === 'commonList' && Boolean(commonList)));
             if (override.action === 'render') state.renderKinds.set(node.id, override.kind === 'button' ? 'button' : 'sprite');
             if (node.patchCandidate) {
@@ -930,7 +922,8 @@ type NodeEditorState = Pick<PanelState, 'document' | 'preferredActions' | 'actio
 function commonListPreview(editor: NodeEditorState = state) {
     const selections = new Map([...editor.commonListPrefabs].filter(([id, url]) =>
         editor.kinds.get(id) === 'commonList' && Boolean(commonListPrefabForUrl(url))));
-    return applyCommonListPreview(editor.document?.tree ?? [], editor.preferredActions, selections, editor.explicitIds);
+    return applyCommonListPreview(editor.document?.tree ?? [], editor.preferredActions, selections, editor.explicitIds,
+        state.settings.importHiddenLayers !== false);
 }
 
 function missingCommonList(editor: NodeEditorState): TreeNodeDto | undefined {
@@ -957,12 +950,14 @@ function nodeOverride(node: TreeNodeDto, editor: NodeEditorState, effective: boo
     const generatedKind = editor.kinds.get(node.id) ?? node.kind;
     const commonList = generatedKind === 'commonList' ? commonListPrefabForUrl(editor.commonListPrefabs.get(node.id)) : undefined;
     const activeList = action === 'generate' && Boolean(commonList);
-    const kind = action === 'render' ? editor.renderKinds.get(node.id) ?? (generatedKind === 'button' ? 'button' : 'sprite')
+    const kind = action === 'empty' ? 'node'
+        : action === 'render' ? editor.renderKinds.get(node.id) ?? (generatedKind === 'button' ? 'button' : 'sprite')
         : generatedKind;
+    const chosenKind = kind === 'commonList' && !commonList ? editor.defaults.get(node.id)?.kind ?? node.kind : kind;
     const value: ImportOverride = {
         id: node.id, action,
-        kind: kind === 'commonList' && !commonList ? editor.defaults.get(node.id)?.kind ?? node.kind : kind,
-        nineSlice: activeList ? false : editor.patches.has(node.id), explicit: editor.explicitIds.has(node.id),
+        kind: isNodeOverrideKind(chosenKind) ? chosenKind : 'auto',
+        nineSlice: action !== 'empty' && !activeList && editor.patches.has(node.id), explicit: editor.explicitIds.has(node.id),
         ...(commonList ? { commonListPrefab: commonList.url } : {}),
         ...(editor.renamedIds.has(node.id) ? { name: editor.names.get(node.id) ?? node.name } : {}),
     };
@@ -1020,6 +1015,10 @@ function setAction(node: TreeNodeDto, action: ImportAction): void {
 
 function effectiveNodeName(node: TreeNodeDto): string {
     return state.names.get(node.id) ?? node.name;
+}
+
+function updatePreviewMeta(node: TreeNodeDto): void {
+    element('#preview-meta').textContent = `${effectiveNodeName(node)} · ${Math.round(node.width)}×${Math.round(node.height)}`;
 }
 
 function explicitOverrides(): ImportOverride[] {
@@ -1118,7 +1117,8 @@ function appendTreeNode(container: HTMLElement, node: TreeNodeDto, depth: number
     const name = document.createElement('div');
     name.className = `node-name${state.renamedIds.has(node.id) ? ' is-renamed' : ''}`;
     name.textContent = displayName;
-    const strategySummary = strategySummaryForNode(node, state.explicitIds.has(node.id));
+    const selectedAction = safeAction(node, state.actions.get(node.id) ?? node.action);
+    const strategySummary = strategySummaryForNode(node, state.explicitIds.has(node.id), selectedAction);
     name.title = [
         state.renamedIds.has(node.id) ? `Figma 原名：${node.name}` : '选择节点，在右侧修改导入节点名',
         strategySummary.strategy,
@@ -1149,7 +1149,6 @@ function appendTreeNode(container: HTMLElement, node: TreeNodeDto, depth: number
 
     const actionBadge = document.createElement('span');
     actionBadge.className = 'node-action-badge';
-    const selectedAction = safeAction(node, state.actions.get(node.id) ?? node.action);
     actionBadge.textContent = actionOptionsForNode(node).find(([value]) => value === selectedAction)?.[1] ?? selectedAction;
     actionBadge.title = strategySummary.strategy || actionBadge.textContent;
     row.append(main, actionBadge);
@@ -1164,6 +1163,8 @@ function renderNodeProperties(): void {
     const container = element('#node-properties');
     container.replaceChildren();
     const node = state.selectedId ? findNode(state.selectedId, commonListPreview().tree) : undefined;
+    const stage = element('#preview-stage');
+    stage.classList.toggle('is-empty-node', Boolean(node && state.actions.get(node.id) === 'empty'));
     if (!node) {
         const empty = document.createElement('p');
         empty.className = 'inspector-empty';
@@ -1204,6 +1205,20 @@ function renderNodeProperties(): void {
     action.disabled = state.busy;
     field('导入方式', action);
 
+    const summary = strategySummaryForNode(node, state.explicitIds.has(node.id), selectedAction);
+    const note = document.createElement('div');
+    note.className = 'node-inspector-note';
+    if (selectedAction === 'empty') {
+        const width = Math.max(1, node.width), height = Math.max(1, node.height);
+        const scale = Math.min(120 / width, 90 / height);
+        stage.style.setProperty('--frame-width', `${width * scale}px`);
+        stage.style.setProperty('--frame-height', `${height * scale}px`);
+        updatePreviewMeta(node);
+        note.textContent = summary.strategy ?? '';
+        container.appendChild(note);
+        return;
+    }
+
     const generatedKind = state.kinds.get(node.id) ?? node.kind;
     const selectedKind = selectedAction === 'render'
         ? state.renderKinds.get(node.id) ?? (generatedKind === 'button' ? 'button' : 'sprite') : generatedKind;
@@ -1216,7 +1231,7 @@ function renderNodeProperties(): void {
     const kindOptions = kindOptionsForAction(selectedAction);
     const kind = makeSelect(
         'kind-select',
-        effectiveKind,
+        isNodeOverrideKind(effectiveKind) ? effectiveKind : 'auto',
         kindOptions,
         `${displayName} 节点类型`,
     );
@@ -1237,7 +1252,7 @@ function renderNodeProperties(): void {
     const patch = document.createElement('label');
     patch.className = 'toggle-row patch-toggle';
     patch.title = node.patchCandidate
-        ? 'Figma 分片优先：按 Figma 原始边界导入，不能关闭；仍可忽略整个节点'
+        ? '按 Figma 原始边界导入。可改为「空节点」或「忽略」。'
         : '该节点不是有效的 Figma 分片';
     const patchInput = document.createElement('input');
     patchInput.type = 'checkbox';
@@ -1250,9 +1265,6 @@ function renderNodeProperties(): void {
         : '切片 · 非候选节点';
     patch.append(patchInput, patchIcon);
     container.appendChild(patch);
-    const summary = strategySummaryForNode(node, state.explicitIds.has(node.id));
-    const note = document.createElement('div');
-    note.className = 'node-inspector-note';
     const hiddenIgnored = hiddenLayerIds(state.document?.tree ?? [], state.settings.importHiddenLayers !== false).has(node.id);
     for (const text of [selectedAction === 'generate' && selectedKind === 'commonList' && !commonListPrefabForUrl(state.commonListPrefabs.get(node.id))
         ? '请选择具体的公共 List 预制体后再导入；选择前沿用原节点策略。' : undefined,
@@ -1280,7 +1292,7 @@ function renderTree(resetScroll = false, updateInspector = true): void {
             const title = document.createElement('strong');
             title.textContent = '还没有节点';
             const body = document.createElement('p');
-            body.textContent = '读取 Figma 链接后，可逐层选择生成、PNG 整层或更新。';
+            body.textContent = '读取 Figma 链接后，可为每个节点选择导入方式。';
             empty.append(glyph, title, body);
             tree.appendChild(empty);
             return;
@@ -1314,12 +1326,13 @@ async function preview(node: TreeNodeDto): Promise<void> {
     const revision = ++previewRevision;
     const frameId = activeBatchId;
     renderTree();
-    element('#preview-meta').textContent = `${effectiveNodeName(node)} · ${Math.round(node.width)}×${Math.round(node.height)}`;
+    updatePreviewMeta(node);
     const stage = element('#preview-stage');
     const image = element<HTMLImageElement>('#preview-image');
-    stage.classList.add('is-loading');
-    stage.classList.remove('has-image');
+    stage.classList.remove('has-image', 'is-loading');
     image.removeAttribute('src');
+    if (state.actions.get(node.id) === 'empty') return;
+    stage.classList.add('is-loading');
     try {
         const precedingSync = batchSyncTask;
         const read = previewReadTask.catch(() => undefined).then(async () => {
@@ -1343,6 +1356,15 @@ async function preview(node: TreeNodeDto): Promise<void> {
         if (previewRevision === revision) showToast(error instanceof Error ? error.message : '预览失败。', true);
     } finally {
         if (previewRevision === revision) stage.classList.remove('is-loading');
+    }
+}
+
+function renderAfterActionChange(): void {
+    const node = state.selectedId && findNode(state.selectedId);
+    if (node && element('#preview-stage').classList.contains('is-empty-node') !== (state.actions.get(node.id) === 'empty')) {
+        void preview(node);
+    } else {
+        renderTree();
     }
 }
 
@@ -1376,7 +1398,7 @@ function applyPreset(name: string): void {
     root().querySelectorAll<HTMLElement>('[data-preset]').forEach((button) => {
         button.classList.toggle('active', button.dataset.preset === name);
     });
-    renderTree();
+    renderAfterActionChange();
     updateSummary();
     persistNodeOverrides();
 }
@@ -1900,6 +1922,7 @@ function bindEvents(): void {
             // A name blur can be the first click on a native select. Preserve
             // that select instead of destroying its newly-opened menu.
             target.value = customName;
+            updatePreviewMeta(node);
             root().querySelectorAll<HTMLSelectElement>('[data-action-for], [data-kind-for], [data-common-list-for]')
                 .forEach((control) => {
                     if (control.dataset.actionFor === node.id) control.setAttribute('aria-label', `${customName} 导入方式`);
@@ -1926,13 +1949,14 @@ function bindEvents(): void {
                 if (action === 'render' && node.children.length) {
                     showToast(`“${effectiveNodeName(node)}”将作为整层导入，${descendants(node).length} 个子节点不会单独生成。`);
                 }
-                renderTree();
+                renderAfterActionChange();
                 persistNodeOverrides();
             }
         } else if (target.dataset.kindFor) {
             const node = findNode(target.dataset.kindFor);
             if (!node) return;
-            const kind = target.value as NodeKind;
+            const kind = target.value;
+            if (!isNodeOverrideKind(kind)) return;
             if (state.actions.get(node.id) === 'render') state.renderKinds.set(node.id, kind === 'button' ? 'button' : 'sprite');
             else state.kinds.set(node.id, kind);
             state.explicitIds.add(node.id);
@@ -1957,7 +1981,7 @@ function bindEvents(): void {
             // Figma definition; the source decision is shared with the importer.
             reconcileActions();
             renderTree();
-            if (findNode(target.dataset.patchFor)?.patchCandidate) showToast('Figma 分片优先，不能关闭；可在导入方式中忽略整个节点。');
+            if (findNode(target.dataset.patchFor)?.patchCandidate) showToast('Figma 分片默认启用。可在导入方式中选择「空节点」或「忽略」。');
         }
         updateSummary();
     });

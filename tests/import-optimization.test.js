@@ -6,7 +6,7 @@ const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } = require(
 const { join, resolve, relative, isAbsolute } = require('node:path');
 const { tmpdir } = require('node:os');
 const { PNG } = require('pngjs');
-const { buildAssets, decisionMap, makeSpec, withCommonListReplacements } = require('../dist/main');
+const { buildAssets, decisionMap, makeSpec, withCommonListReplacements, preflightPrefabReferences } = require('../dist/main');
 const { COMMON_LIST_PREFABS } = require('../dist/common-list');
 const { compileImportPlan } = require('../dist/figma/import-planner');
 const { parseNode } = require('../dist/figma/parser');
@@ -111,6 +111,101 @@ function fixture(t) {
     return { run, localFolder, outputFolder, exportBytes, fillBytes, localAssets, exports, downloads, writes,
         lookups, existing, bindings, notes, writeAsset, fillRequests: () => fillRequests };
 }
+
+test('an explicit empty frame skips all resources and references, preserves geometry and leaves siblings usable', async (t) => {
+    const f = fixture(t);
+    const outer = parseNode({ id: 'outer', name: 'img_group', type: 'FRAME',
+        absoluteBoundingBox: { x: 10, y: 20, width: 400, height: 600 },
+        exportSettings: [{ format: 'PNG' }], children: [
+            { id: 'slot', name: 'btn_Bonus', type: 'FRAME', layoutMode: 'VERTICAL', clipsContent: true,
+                opacity: 0.4, cornerRadius: 15, visible: false, strokeWeight: 3,
+                absoluteBoundingBox: { x: 80, y: 120, width: 30, height: 70 }, size: { x: 70, y: 30 },
+                relativeTransform: [[0, -1, 100], [1, 0, 100]], fills: [{ type: 'GRADIENT_LINEAR' }],
+                strokes: [{ type: 'SOLID' }], children: [
+                    { id: 'alpha', type: 'RECTANGLE', name: 'Mask', isMask: true, maskType: 'ALPHA' },
+                    { id: 'tile', type: 'RECTANGLE', name: 'Tile',
+                        fills: [{ type: 'IMAGE', imageRef: 'unused', scaleMode: 'TILE' }] },
+                    { id: 'ref', type: 'INSTANCE', name: 'Missing',
+                        componentProperties: { prefab: { type: 'TEXT', value: 'MissingPrefab' } } },
+                ] },
+            { id: 'text', name: 'Caption', type: 'TEXT', characters: 'Kept' },
+        ] });
+    writeFileSync(join(f.localFolder, 'img_group.png'), bitmap(110));
+    writeFileSync(join(f.localFolder, 'btn_Bonus.png'), bitmap(100));
+    const doc = session([outer]);
+    const decisions = decisionMap([
+        { id: 'slot', name: 'BonusSlot', action: 'empty', kind: 'button', nineSlice: true, explicit: true },
+        { id: 'tile', action: 'generate', kind: 'commonList', commonListPrefab: COMMON_LIST_PREFABS[0].url, explicit: true },
+    ], []);
+    assert.equal((await preflightPrefabReferences(doc, decisions, DEFAULT_SETTINGS)).size, 0);
+    const { assets } = await f.run([outer], decisions);
+    assert.equal(assets.size, 0);
+    for (const requests of [f.exports, f.downloads, f.writes, f.lookups, f.existing, f.bindings]) assert.deepEqual(requests, []);
+    assert.equal(f.fillRequests(), 0);
+    const plans = compileImportPlan(doc.roots, decisions);
+    const root = makeSpec(outer, undefined, decisions, plans, doc.nodeById, assets, new Map(), true);
+    assert.equal(root.action, 'generate');
+    const [slot, text] = root.children;
+    assert.equal(text.characters, 'Kept');
+    assert.equal(slot.action, 'empty');
+    assert.equal(slot.name, 'BonusSlot');
+    assert.equal(slot.kind, 'node');
+    assert.equal(slot.planReason, 'empty-node');
+    assert.deepEqual(slot.frame, outer.children[0].absoluteBoundingBox);
+    assert.deepEqual(slot.parentFrame, outer.absoluteBoundingBox);
+    assert.deepEqual(slot.intrinsicSize, { width: 70, height: 30 });
+    assert.deepEqual(slot.relativeTransform, outer.children[0].relativeTransform);
+    assert.equal(Math.abs(slot.rotation), 90);
+    assert.equal(slot.visible, false);
+    assert.equal(slot.opacity, 1);
+    assert.equal(slot.clipsContent, false);
+    assert.equal(slot.flattenBoundary, true);
+    for (const key of ['fills', 'strokes', 'children']) assert.deepEqual(slot[key], []);
+    for (const key of ['layout', 'prefab', 'sprite', 'characters', 'fontUuid', 'textStyle', 'aliasFigmaIds']) {
+        assert.equal(slot[key], undefined);
+    }
+    assert.equal(outer.children[0].children.length, 3, 'the original tree survives for switching back');
+});
+
+test('manual empty overrides forced text, vector, slice, cached visuals and existing Prefab references', async (t) => {
+    const f = fixture(t);
+    const nodes = [
+        imageNode('visual'),
+        parseNode({ id: 'text', name: 'Text', type: 'TEXT', characters: 'Skip', style: { fontFamily: 'Font' } }),
+        parseNode({ id: 'ref', name: 'Popup', type: 'INSTANCE',
+            componentProperties: { prefab: { type: 'TEXT', value: 'PopupUnknown' } } }),
+    ];
+    const doc = session(nodes);
+    const decisions = decisionMap(nodes.map(({ id }) => ({
+        id, kind: 'commonList', action: 'empty', commonListPrefab: COMMON_LIST_PREFABS[0].url, explicit: true, nineSlice: true,
+    })), nodes.map(({ id }) => ({ id, kind: 'sprite', action: 'render', patchCandidate: true, children: [] })));
+    assert.equal((await preflightPrefabReferences(doc, decisions, DEFAULT_SETTINGS)).size, 0);
+    assert.equal((await f.run(nodes, decisions)).assets.size, 0);
+    for (const node of nodes) {
+        const spec = makeSpec(node, undefined, decisions, compileImportPlan(nodes, decisions), doc.nodeById,
+            new Map([[node.id, { uuid: 'stale' }]]), new Map([['Font', 'font-uuid']]), true);
+        assert.equal(spec.action, 'empty');
+        assert.equal(spec.kind, 'node');
+        assert.equal(spec.name, node.name);
+        assert.equal(spec.isRoot, true);
+        assert.deepEqual(spec.children, []);
+        assert.equal(spec.prefab ?? spec.sprite ?? spec.characters ?? spec.fontUuid, undefined);
+    }
+    assert.equal(f.fillRequests(), 0);
+});
+
+test('an empty child stays reachable inside an automatically rasterized boolean group', async (t) => {
+    const f = fixture(t);
+    const group = parseNode({ id: 'bool', name: 'Union', type: 'BOOLEAN_OPERATION',
+        children: [{ id: 'part', type: 'RECTANGLE', name: 'Geometry' }] });
+    const decisions = decisionMap([{ id: 'part', kind: 'node', action: 'empty', nineSlice: false, explicit: true }], []);
+    const { assets } = await f.run([group], decisions);
+    assert.equal(assets.size, 0);
+    const spec = makeSpec(group, undefined, decisions, compileImportPlan([group], decisions), session([group]).nodeById,
+        assets, new Map(), true);
+    assert.equal(spec.action, 'generate');
+    assert.equal(spec.children[0].action, 'empty');
+});
 
 test('prefab references skip their own raster and every nested image, mask, slice and tiled resource', async (t) => {
     const f = fixture(t);
@@ -345,7 +440,7 @@ for (const interruption of [false, true]) {
         assert.equal(f.fillRequests(), 1);
         assert.equal(f.bindings.length, 1);
         assert.equal(result.assets.get(node.id), f.bindings[0].asset);
-        assert.equal(f.writes[0].url, 'db://assets/figma-importer/Shared.png');
+        assert.equal(f.writes[0].url, `db://assets/${DEFAULT_SETTINGS.assetFolder}/Shared.png`);
     });
 }
 
@@ -601,7 +696,7 @@ for (const plain of [false, true]) {
         const f = fixture(t);
         const node = imageNode(`preexisting-${plain}`);
         if (!plain) node.effects = [{ type: 'DROP_SHADOW', visible: true }];
-        const asset = { uuid: 'preexisting-output-frame', url: 'db://assets/figma-importer/Shared.png', sliced: true };
+        const asset = { uuid: 'preexisting-output-frame', url: `db://assets/${DEFAULT_SETTINGS.assetFolder}/Shared.png`, sliced: true };
         writeFileSync(join(f.outputFolder, 'Shared.png'), bitmap(90));
         f.localAssets.set(asset.url, asset);
         const result = await f.run([node]);
@@ -624,7 +719,7 @@ for (const plain of [false, true]) {
             a.effects = [{ type: 'DROP_SHADOW', visible: true }];
             b.effects = [{ type: 'DROP_SHADOW', visible: true }];
         }
-        const asset = { uuid: 'original-output-frame', url: 'db://assets/figma-importer/Shared.png', sliced: true };
+        const asset = { uuid: 'original-output-frame', url: `db://assets/${DEFAULT_SETTINGS.assetFolder}/Shared.png`, sliced: true };
         writeFileSync(join(f.outputFolder, 'Shared.png'), bitmap(90));
         f.localAssets.set(asset.url, asset);
         t.mock.method(AssetWriter.prototype, 'existingForSource', async () => assert.fail('name reuse must not inspect legacy source variants'));

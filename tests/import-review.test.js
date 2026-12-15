@@ -6,6 +6,7 @@ const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { compareSavedReviewScene, diffReviewNodes, validateRemovalSelection } = require('../dist/import-review-model');
 const { ImportReviewRecorder, ImportReviewService, buildReviewSourceTree } = require('../dist/importer/import-review');
+const { figmaDataPath, writeFigmaData } = require('../dist/importer/figma-data');
 const { finalizeImportReview } = require('../dist/importer/import-review-finalize');
 const { captureReviewScene, registerSceneReview, prepareReviewRemoval, finishReviewRemoval, refreshReviewAfter } = require('../dist/import-review-scene');
 
@@ -97,6 +98,7 @@ async function fixture(t, options = {}) {
     await recorder.beforeWrite(url, Boolean(options.existed));
     await fs.writeFile(path, 'new-image');
     await fs.writeFile(`${path}.meta`, JSON.stringify({ uuid: 'image', subMetas: { sprite: { uuid: 'sprite' }, texture: { uuid: 'texture' } } }));
+    if (options.figmaData) await writeFigmaData(project, 'images', 'image', options.figmaData);
     await fs.writeFile(join(project, 'assets', 'target.prefab'), JSON.stringify([{ __uuid__: 'sprite' }]));
     const source = { id: 'figma', name: 'original', type: 'RECTANGLE', visible: true, children: [] };
     recorder.bind(source, { uuid: 'sprite', url }, options.existed ? 'cache' : 'figma');
@@ -134,6 +136,7 @@ async function fixture(t, options = {}) {
             if (options.failSaveSecond && saves === 2) throw new Error('detach save failed');
             if (failSave) { failSave = false; throw new Error('save failed'); }
             await fs.writeFile(join(project, 'assets', 'target.prefab'), JSON.stringify([{ __uuid__: detached ? null : 'sprite' }]));
+            if (detached && options.afterDetachSave) await options.afterDetachSave(project);
         }
         if (method === 'query-dirty') return false;
     });
@@ -177,6 +180,41 @@ test('confirmed deletion backs up exact bytes then detaches and saves before del
     assert.match((await fs.readFile(join(result.backupFolder, 'target-before.json'))).toString(), /sprite/);
     assert.ok(f.calls.findIndex((call) => call[1] === 'save-scene') < f.calls.findIndex((call) => call[1] === 'delete-asset'));
     await assert.rejects(fs.stat(f.path), { code: 'ENOENT' });
+});
+test('cleanup backs up exact external image binding bytes and leaves the original available for recovery', async (t) => {
+    const f = await fixture(t, { figmaData: { version: 1 } });
+    const originalPath = figmaDataPath(f.project, 'images', 'image');
+    const original = await fs.readFile(originalPath);
+    const result = await f.service.apply(f.report.id, [f.url]);
+    assert.equal(result.assets[0].state, 'deleted');
+    const manifest = JSON.parse(await fs.readFile(join(result.backupFolder, 'manifest.json'), 'utf8'));
+    const [entry] = manifest.assets;
+    assert.equal(entry.uuid, 'sprite');
+    assert.equal(entry.imageUuid, 'image');
+    assert.deepEqual(await fs.readFile(join(result.backupFolder, entry.figmaData)), original);
+    assert.deepEqual(await fs.readFile(originalPath), original);
+});
+for (const change of ['added', 'removed', 'modified']) {
+    test(`a binding ${change} after review blocks image cleanup before detaching`, async (t) => {
+        const f = await fixture(t, { figmaData: change === 'added' ? undefined : { version: 1 } });
+        if (change === 'removed') await fs.unlink(figmaDataPath(f.project, 'images', 'image'));
+        else await writeFigmaData(f.project, 'images', 'image', { version: 1, updated: true });
+        await assert.rejects(f.service.apply(f.report.id, [f.url]), /来源记录已变化/);
+        assert.equal(f.isDetached(), false);
+        assert.equal(f.calls.some((call) => ['delete-asset', 'save-scene'].includes(call[1])), false);
+        assert.equal(await fs.readFile(f.path, 'utf8'), 'new-image');
+    });
+}
+test('cleanup rechecks external bindings after saving and before deleting the asset', async (t) => {
+    const f = await fixture(t, {
+        figmaData: { version: 1 },
+        afterDetachSave: (project) => writeFigmaData(project, 'images', 'image', { version: 1, updated: true }),
+    });
+    const result = await f.service.apply(f.report.id, [f.url]);
+    assert.equal(result.assets[0].state, 'new');
+    assert.match(result.warnings[0], /来源记录已变化/);
+    assert.equal(f.calls.some((call) => call[1] === 'delete-asset'), false);
+    assert.equal(await fs.readFile(f.path, 'utf8'), 'new-image');
 });
 test('external project references block cleanup before detaching anything', async (t) => {
     const f = await fixture(t, { foreign: true });

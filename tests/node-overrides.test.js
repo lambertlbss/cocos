@@ -39,6 +39,22 @@ function settings(scale) {
     };
 }
 
+test('empty is a manual per-node choice, survives a rename and clears without altering smart defaults', async (t) => {
+    const fileKey = 'manual-empty';
+    const tree = [{ id: '4:1', action: 'render', kind: 'sprite', patchCandidate: true, children: [] }];
+    const original = { id: '4:1', action: 'empty', kind: 'node', nineSlice: true, explicit: true };
+    t.after(() => methods.saveNodeOverrides(fileKey, [], [original.id]));
+    assert.equal(decisionMap([], tree).get(original.id).action, 'render');
+    const saved = await methods.saveNodeOverrides(fileKey, [original], [original.id]);
+    assert.deepEqual(saved, [{ ...original, nineSlice: false }]);
+    const renamed = await patchNodeNames(fileKey, [{ id: original.id, name: 'Slot', fallback: original }]);
+    assert.deepEqual(decisionMap(renamed, tree).get(original.id), {
+        name: 'Slot', action: 'empty', kind: 'node', nineSlice: false, explicit: true,
+    });
+    const cleared = await methods.saveNodeOverrides(fileKey, [], [original.id]);
+    assert.equal(decisionMap(cleared, tree).get(original.id).action, 'render');
+});
+
 test('saved public List selections retain the chosen path when a node is renamed', async (t) => {
     const fileKey = 'list-override-test';
     const selection = COMMON_LIST_PREFABS[1];
@@ -85,6 +101,19 @@ test('recognized Figma slice decisions outrank an explicit opt-out while ignore 
     assert.equal(ignored.nineSlice, false);
 });
 
+test('legacy manual ScrollView overrides revert to automatic kind while preserving other settings', async (t) => {
+    const fileKey = 'legacy-scroll-kind';
+    const override = { id: 'legacy:1', name: 'Renamed List', action: 'generate', kind: 'scrollView',
+        nineSlice: false, explicit: true };
+    t.after(() => methods.saveNodeOverrides(fileKey, [], [override.id]));
+    assert.deepEqual(await methods.saveNodeOverrides(fileKey, [override], [override.id]), [{ ...override, kind: 'auto' }]);
+    const tree = [{ id: override.id, action: 'generate', kind: 'scrollView', children: [] }];
+    assert.equal(decisionMap([], tree).get(override.id).kind, 'scrollView');
+    assert.deepEqual(decisionMap([override], tree).get(override.id), {
+        action: 'generate', kind: 'auto', nineSlice: false, name: 'Renamed List', explicit: true,
+    });
+});
+
 test('serializes settings writes so a slower older write cannot overwrite a newer value', async () => {
     let releaseFirstWrite;
     let markFirstWriteStarted;
@@ -105,6 +134,14 @@ test('serializes settings writes so a slower older write cannot overwrite a newe
     await Promise.all([first, second]);
 
     assert.equal(projectProfile.get('figma-importer-cocos:settings').scale, 2);
+});
+
+test('defaults image output to the texture subdirectory and keeps an explicit project path', async () => {
+    const defaults = await methods.saveSettings({ ...settings(1), assetFolder: '   ' });
+    assert.equal(defaults.assetFolder, 'figma-importer/texture');
+    assert.equal(defaults.prefabFolder, 'figma-prefabs');
+    const custom = await methods.saveSettings({ ...defaults, assetFolder: 'figma-importer' });
+    assert.equal(custom.assetFolder, 'figma-importer');
 });
 
 test('persists only explicit, sanitized node strategy overrides by Figma file key', async () => {

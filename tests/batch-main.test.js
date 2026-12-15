@@ -12,7 +12,9 @@ const { AssetWriter } = require('../dist/importer/assets');
 const { FigmaImporterMcpApi } = require('../dist/mcp-api');
 const { RoundtripService } = require('../dist/roundtrip/service');
 const { parseFigmaSource } = require('../dist/figma/url');
-const { createPrefabSyncRecord, figmaFrameSourceHash } = require('../dist/importer/prefab-sync');
+const { createMinimalPrefabJson, createPrefabSyncRecord, figmaFrameSourceHash,
+    resolveExistingNodeFileIds } = require('../dist/importer/prefab-sync');
+const figmaData = require('../dist/importer/figma-data');
 const { DEFAULT_SETTINGS } = require('../dist/types');
 
 const FILE = 'BatchFile12345';
@@ -494,6 +496,159 @@ for (const problem of ['ambiguous-save', 'dirty-target', 'dirty-query-unavailabl
         assert.equal(f.imports.length, 1);
     });
 }
+
+// Exercise the real batch preflight, Prefab save, disk audit and sync record commit.
+// Only Creator itself is simulated. Each test owns a temporary project.
+async function prefabProject(t, { legacy = false } = {}) {
+    const f = fixture(t);
+    f.hooks.setLinkedImporter(f.hooks.linkedImporter);
+    const project = global.Editor.Project.path;
+    const uuid = '84bbdce8-9f1c-4cee-9e66-134baaa25ddd';
+    const url = 'db://assets/' + DEFAULT_SETTINGS.prefabFolder + '/Home.prefab';
+    const info = { uuid, url, imported: true, importer: 'prefab', type: 'cc.Prefab' };
+    const path = join(project, url.slice('db://'.length));
+    const meta = { uuid, importer: 'prefab', userData: { unrelated: 'preserved' } };
+    const sourceHash = figmaFrameSourceHash(FILE, '20:1');
+    const contexts = [];
+    const calls = [];
+    let entries;
+    mkdirSync(dirname(path), { recursive: true });
+    if (legacy) {
+        meta.userData.figmaImporter = createPrefabSyncRecord(sourceHash, '20:1', 'legacyRoot', 'legacyTransform');
+        entries = JSON.parse(createMinimalPrefabJson('Home', { width: 320, height: 480 }, 'legacyRoot', 'legacyTransform'));
+        writeFileSync(path, JSON.stringify(entries));
+    }
+    const originalMeta = JSON.stringify(meta);
+    t.mock.method(global.Editor.Message, 'request', async (channel, method, arg, data) => {
+        calls.push(method);
+        if (method === 'query-asset-info') return entries && (arg === uuid || arg === url) ? info : null;
+        if (method === 'query-asset-meta') {
+            assert.equal(arg, uuid);
+            return meta;
+        }
+        if (method === 'create-asset') {
+            assert.equal(arg, url);
+            assert.equal(entries, undefined);
+            entries = JSON.parse(data);
+            writeFileSync(path, data);
+            return info;
+        }
+        if (method === 'query-dirty') return false;
+        if (method === 'snapshot' || method === 'open-asset') return;
+        if (method === 'execute-scene-script' && arg.method === 'inspectPrefabContext') return { ready: true };
+        if (method === 'execute-scene-script' && arg.method === 'importDocument') {
+            const context = arg.args[0].prefabContext;
+            contexts.push(context);
+            assert.equal(context.prefabUuid, uuid);
+            assert.equal(context.rootFileId, entries[4].fileId);
+            const child = context.existingNodeFileIds['20:11'] ?? 'childFileId';
+            if (!entries[1]._children.length) {
+                entries[1]._children.push({ __id__: 5 });
+                entries.push({ __type__: 'cc.Node', _parent: { __id__: 1 }, _prefab: { __id__: 6 } },
+                    { __type__: 'cc.PrefabInfo', fileId: child, root: { __id__: 1 }, asset: { __id__: 0 } });
+            }
+            return { created: 0, updated: 1, prefabSync: {
+                nodeFileIds: { '20:1': context.rootFileId, '20:11': child },
+                managedNodeFileIds: [context.rootFileId, child], managedComponentFileIds: [entries[3].fileId],
+                managedHelperFileIds: [],
+            } };
+        }
+        if (method === 'save-scene') return writeFileSync(path, JSON.stringify(entries));
+        throw new Error(`Unexpected Creator request: ${channel}/${method}`);
+    });
+    t.after(() => {
+        assert.equal(calls.includes('save-asset-meta'), false);
+        assert.equal(JSON.stringify(meta), originalMeta);
+    });
+    const { items } = await f.methods.resolveBatchSource(link('20:1'));
+    const run = async () => (await f.methods.importBatch(f.request(items))).items[0];
+    return { path, uuid, calls, contexts, run, sourceHash, profile: f.profile,
+        recordPath: figmaData.figmaDataPath(project, 'prefabs', uuid),
+        readRecord: () => figmaData.readFigmaData(project, 'prefabs', uuid) };
+}
+
+for (const legacy of [false, true]) {
+    test(`batch reuses saved fileIds from figma-data after ${legacy ? 'a legacy Meta import' : 'Prefab creation'}`, async (t) => {
+        const p = await prefabProject(t, { legacy });
+        const first = await p.run();
+        assert.equal(first.status, 'success', first.error);
+        const record = await p.readRecord();
+        assert.equal(record.sourceHash, p.sourceHash);
+        assert.equal(record.rootFileId, legacy ? 'legacyRoot' : p.contexts[0].rootFileId);
+        assert.doesNotMatch(readFileSync(p.recordPath, 'utf8'), /BatchFile12345|20:1/);
+        assert.equal(p.contexts[0].existingNodeFileIds['20:11'], undefined);
+        p.profile.clear(); // A checkout without the previous machine's local bindings.
+        const second = await p.run();
+        assert.equal(second.status, 'success', second.error);
+        assert.equal(p.calls.filter(method => method === 'create-asset').length, legacy ? 0 : 1);
+        assert.deepEqual(p.contexts[1].existingNodeFileIds, { '20:1': record.rootFileId, '20:11': 'childFileId' });
+        assert.deepEqual(p.contexts[1].managedNodeFileIds, record.managedNodeFileIds);
+        assert.deepEqual(p.contexts[1].managedComponentFileIds, record.managedComponentFileIds);
+        assert.equal(p.profile.get('prefabBindingsV1')[p.sourceHash], p.uuid);
+    });
+}
+
+test('a corrupt or foreign external record blocks the batch before mutation even with valid legacy Meta', async (t) => {
+    const p = await prefabProject(t, { legacy: true });
+    const first = await p.run();
+    assert.equal(first.status, 'success', first.error);
+    const valid = JSON.parse(readFileSync(p.recordPath, 'utf8'));
+    for (const damaged of ['{', JSON.stringify({ ...valid, record: {} }),
+        JSON.stringify({ ...valid, record: { ...valid.record, sourceHash: figmaFrameSourceHash(OTHER, '20:1') } })]) {
+        writeFileSync(p.recordPath, damaged);
+        await assert.rejects(p.run());
+        assert.equal(readFileSync(p.recordPath, 'utf8'), damaged);
+    }
+    assert.equal(p.calls.filter(method => method === 'snapshot').length, 1);
+});
+
+test('a failed first record write recovers only the exact newly-created Prefab on retry', async (t) => {
+    const p = await prefabProject(t);
+    const blocked = t.mock.method(figmaData, 'writeFigmaData', async () => { throw new Error('record write blocked'); });
+    const failed = await p.run();
+    assert.equal(failed.status, 'failed');
+    assert.equal(p.contexts.length, 0);
+    assert.equal(await p.readRecord(), undefined);
+    const pending = p.profile.get('pendingPrefabSyncV1')[p.sourceHash];
+    assert.equal(pending.prefabUuid, p.uuid);
+    blocked.mock.restore();
+
+    const seed = readFileSync(p.path, 'utf8');
+    const replacement = JSON.parse(seed);
+    replacement[4].fileId = 'differentRootId';
+    writeFileSync(p.path, JSON.stringify(replacement));
+    await assert.rejects(p.run());
+    assert.equal(p.contexts.length, 0);
+    assert.equal(await p.readRecord(), undefined);
+    writeFileSync(p.path, seed);
+    const recovered = await p.run();
+    assert.equal(recovered.status, 'success', recovered.error);
+    assert.equal(p.calls.filter(method => method === 'create-asset').length, 1);
+    assert.equal(p.contexts[0].rootFileId, pending.record.rootFileId);
+    assert.equal((await p.readRecord()).rootFileId, pending.record.rootFileId);
+    assert.equal(p.profile.get('pendingPrefabSyncV1')[p.sourceHash], undefined);
+});
+
+test('a failed external commit after save keeps recovery data and restores child fileIds on retry', async (t) => {
+    const p = await prefabProject(t);
+    const write = figmaData.writeFigmaData;
+    const blocked = t.mock.method(figmaData, 'writeFigmaData', async (...args) => {
+        if (p.calls.includes('save-scene')) throw new Error('external record unavailable');
+        return write(...args);
+    });
+    const failed = await p.run();
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.requiresAttention, true);
+    const pending = p.profile.get('pendingPrefabSyncV1')[p.sourceHash];
+    assert.equal(pending.prefabUuid, p.uuid);
+    assert.equal(resolveExistingNodeFileIds(pending.record, ['20:11'])['20:11'], 'childFileId');
+    blocked.mock.restore();
+    const recovered = await p.run();
+    assert.equal(recovered.status, 'success', recovered.error);
+    assert.equal(p.contexts[1].existingNodeFileIds['20:11'], 'childFileId');
+    assert.equal(p.profile.get('pendingPrefabSyncV1')[p.sourceHash], undefined);
+    assert.deepEqual(await p.readRecord(), pending.record);
+});
 
 for (const failure of ['save-timeout', 'rollback-failed']) {
     test(`the real Prefab transaction marks ${failure} as requiring attention`, async (t) => {

@@ -400,7 +400,10 @@ function nestedPrefabFixture() {
         async import(children, scale = 1) {
             const spec = makeSpec({ figmaId: 'attachment-root', isRoot: true, children });
             const result = await importWithPrefabContext(environment, spec, context, scale);
-            context = { ...context, ...result.prefabSync, existingNodeFileIds: result.prefabSync.nodeFileIds };
+            // The real importer replaces its capture. Merging in the old
+            // capture would bring back links after removing the last instance.
+            context = { prefabUuid: context.prefabUuid, rootFileId: context.rootFileId,
+                ...result.prefabSync, existingNodeFileIds: result.prefabSync.nodeFileIds };
             return result;
         },
     };
@@ -1349,6 +1352,171 @@ test('does not build descendants carried by a terminal transform SceneSpec', asy
 
     assert.equal(imported.children.length, 0);
     assert.equal(environment.result.nodeMap[childId], undefined);
+});
+
+test('empty imports only the named frame and its geometry for text, vector and visual containers', async () => {
+    for (const figmaType of ['TEXT', 'VECTOR', 'FRAME']) {
+        const child = makeSpec({
+            figmaId: 'slot', name: 'My slot', figmaType, action: 'empty', kind: 'button',
+            frame: { x: 10, y: 6, width: 30, height: 40 }, intrinsicSize: { width: 20, height: 10 },
+            relativeTransform: [[0, -1, 30], [1, 0, 6]], rotation: -90, visible: false,
+            opacity: 0.4, clipsContent: true, layout: { mode: 'HORIZONTAL' },
+            fills: [{ type: 'SOLID', color: { r: 1, g: 0, b: 0 } }], characters: 'Skip me',
+            sprite: { uuid: 'unused', tiled: true }, prefab: { uuid: 'ignored' }, prefabFitToFrame: true,
+            aliasFigmaIds: ['old-fold'], children: [makeSpec({ figmaId: 'ignored-child' })],
+        });
+        const root = makeSpec({ figmaId: 'root', isRoot: true, children: [child, makeSpec({ figmaId: 'other' })] });
+        const { canvas, result } = await importWithFakeCocos(root, 2);
+        const slot = canvas.children[0].getChildByName('My slot');
+        assert.deepEqual(slot.components.map(c => c.constructor), [UITransform]);
+        assert.deepEqual(slot.getComponent(UITransform).contentSize, { width: 40, height: 20 });
+        assert.deepEqual(slot.getComponent(UITransform).anchorPoint, { x: 0.5, y: 0.5 });
+        assert.deepEqual([slot.position.x, slot.position.y, slot.euler.z], [-50, 48, -90]);
+        assert.equal(slot.active, false);
+        assert.equal(slot.children.length, 0);
+        assert.equal(result.nodeMap.slot, slot.uuid);
+        assert.ok(result.nodeMap.other);
+        assert.equal(result.nodeMap['ignored-child'], undefined);
+        assert.equal(result.nodeMap['old-fold'], undefined);
+    }
+});
+
+test('scene empty drops generated descendants and folded aliases while retaining manual children and scripts', async (t) => {
+    const environment = fakeCocos();
+    const originalLoad = Module._load;
+    t.mock.method(Module, '_load', function load(request, ...args) {
+        return request === 'cc' ? environment.cc : originalLoad.call(this, request, ...args);
+    });
+    const run = (spec, existingMap = {}) => methods.importDocument({
+        packageName: 'figma-importer-cocos', fileKey: 'file-key', rootName: 'Test', rootFrame: spec.frame,
+        scale: 1, updateExisting: true, existingMap, roots: [spec],
+    });
+    const layered = makeSpec({ figmaId: 'slot', kind: 'button', aliasFigmaIds: ['background'],
+        sprite: { uuid: 'bg-frame' }, children: [makeSpec({ figmaId: 'caption', figmaType: 'TEXT' })] });
+    const first = await run(layered);
+    const slot = environment.canvas.children[0];
+    const caption = slot.children[0];
+    const manual = new FakeNode('Manual');
+    caption.addChild(manual);
+    class ManualScript extends Component {}
+    const script = slot.addComponent(ManualScript);
+    assert.equal(first.nodeMap.background, slot.uuid);
+    const second = await run(makeSpec({ figmaId: 'slot', name: 'Slot', action: 'empty' }), first.nodeMap);
+    assert.deepEqual(second.nodeMap, { __root__: slot.uuid, slot: slot.uuid });
+    assert.equal(caption.parent, null);
+    assert.deepEqual(slot.children, [manual]);
+    assert.deepEqual(slot.components, [slot.getComponent(UITransform), script]);
+    assert.equal(slot.name, 'Slot');
+    const restored = await run(layered, second.nodeMap);
+    assert.equal(restored.nodeMap.background, slot.uuid);
+    assert.ok(slot.getComponent(Sprite));
+    assert.ok(slot.getComponent(Button));
+    assert.equal(slot.children.filter(child => child.uuid === restored.nodeMap.caption).length, 1);
+    assert.equal(manual.parent, slot);
+    const restoredCaption = slot.children.find(child => child.uuid === restored.nodeMap.caption);
+    const childScript = restoredCaption.addComponent(ManualScript);
+    await assert.rejects(run(makeSpec({ figmaId: 'slot', action: 'empty' }), restored.nodeMap), /含有手工组件/);
+    assert.equal(restoredCaption.getComponent(ManualScript), childScript);
+    assert.equal(restoredCaption.parent, slot);
+});
+
+test('Prefab empty removes ScrollView helpers and deferred components, keeping only the frame fileIds', async () => {
+    const f = nestedPrefabFixture();
+    const source = makeSpec({ figmaId: 'slot', name: 'Scroll', kind: 'scrollView', opacity: 0.4,
+        children: [makeSpec({ figmaId: 'old-child' })] });
+    const initial = await f.import([source]);
+    const slot = f.root.children[0];
+    const oldView = slot.getChildByName('view');
+    const frame = slot.getComponent(UITransform);
+    assert.ok(slot.getComponent(UIOpacity));
+    assert.ok(initial.prefabSync.managedHelperFileIds.length);
+    const empty = makeSpec({ figmaId: 'slot', name: 'Empty', action: 'empty',
+        frame: { x: 0, y: 0, width: 250, height: 160 } });
+    FakeNode.deferComponentRemoval = true;
+    try {
+        const result = await f.import([empty]);
+        assert.equal(slot.getComponent(UITransform), frame);
+        assert.deepEqual(frame.contentSize, { width: 250, height: 160 });
+        assert.deepEqual(slot.components, [frame]);
+        assert.equal(slot.children.length, 0);
+        assert.equal(oldView.parent, null);
+        assert.equal(result.prefabSync.nodeFileIds.slot, initial.prefabSync.nodeFileIds.slot);
+        assert.equal(result.prefabSync.nodeFileIds['old-child'], undefined);
+        assert.deepEqual(result.prefabSync.managedHelperFileIds, []);
+        assert.deepEqual(new Set(result.prefabSync.managedComponentFileIds),
+            new Set(['attachmentRootTransform', frame.__prefab.fileId]));
+    } finally {
+        FakeNode.deferComponentRemoval = false;
+    }
+    const restored = await f.import([source]);
+    assert.ok(restored.nodeMap['old-child']);
+    assert.equal(f.root.children[0], slot);
+    assert.ok(slot.getComponent(ScrollView));
+});
+
+test('repeatedly switching a referenced Prefab or public List to empty and back keeps exactly one slot', async () => {
+    for (const direct of [false, true]) {
+        const f = nestedPrefabFixture();
+        const source = prefabSpec('slot', 'test-source', { prefabFitToFrame: direct });
+        const empty = makeSpec({ figmaId: 'slot', name: 'Slot', action: 'empty' });
+        await f.import([source]);
+        for (let cycle = 1; cycle <= 2; cycle++) {
+            const instance = direct ? f.root.children[0] : f.root.children[0].children[0];
+            const result = await f.import([empty]);
+            assert.equal(instance.parent, null);
+            assert.equal(f.root.children.length, 1);
+            const slot = f.root.children[0];
+            assert.equal(slot.name, 'Slot');
+            assert.equal(slot.children.length, 0);
+            assert.deepEqual(slot.components.map(c => c.constructor), [UITransform]);
+            assert.equal(result.prefabSync.prefabInstances, undefined);
+            assert.equal(result.nodeMap.slot, slot.uuid);
+            const repeated = await f.import([empty]);
+            assert.equal(repeated.created, 0);
+            assert.deepEqual(repeated.prefabSync, result.prefabSync);
+            assert.equal(f.calls.length, cycle);
+            const restored = await f.import([source]);
+            assert.equal(f.root.children.length, 1);
+            assert.equal(Object.keys(restored.prefabSync.prefabInstances).length, 1);
+            const current = direct ? f.root.children[0] : f.root.children[0].children[0];
+            assert.equal(current._prefab.asset.uuid, 'test-source');
+            assert.equal(f.calls.length, cycle + 1);
+        }
+    }
+});
+
+test('reopened Prefab switches a folded Label to empty and back without losing manual descendants', async () => {
+    const f = nestedPrefabFixture();
+    const folded = makeSpec({ figmaId: 'host', kind: 'label', characters: 'Title',
+        aliasFigmaIds: ['caption'], flattenBoundary: true });
+    const layered = makeSpec({ figmaId: 'host', children: [
+        makeSpec({ figmaId: 'caption', figmaType: 'TEXT', characters: 'Title' }),
+    ] });
+    const empty = makeSpec({ figmaId: 'host', action: 'empty' });
+    const first = await f.import([layered]);
+    const host = f.root.children[0];
+    const manual = new FakeNode('Manual icon');
+    host.children[0].addChild(manual);
+    for (let cycle = 1; cycle <= 2; cycle++) {
+        const cleared = await f.import([empty]);
+        assert.equal(cleared.prefabSync.nodeFileIds.host, first.prefabSync.nodeFileIds.host);
+        assert.equal(cleared.prefabSync.nodeFileIds.caption, undefined);
+        assert.deepEqual(host.children, [manual]);
+        assert.equal(manual.lastKeepWorldTransform, true);
+        host.uuid = 'reopened-' + cycle;
+        const promoted = await f.import([folded]);
+        assert.equal(promoted.nodeMap.caption, host.uuid);
+        assert.ok(host.getComponent(Label));
+        const clearedFold = await f.import([empty]);
+        assert.equal(clearedFold.nodeMap.caption, undefined);
+        assert.equal(clearedFold.prefabSync.nodeFileIds.caption, undefined);
+        assert.equal(host.getComponent(Label), null);
+        const expanded = await f.import([layered]);
+        assert.notEqual(expanded.prefabSync.nodeFileIds.caption, first.prefabSync.nodeFileIds.host);
+        assert.equal(host.children.length, 2);
+        assert.ok(host.children[0].getComponent(Label));
+        assert.equal(host.children[1], manual);
+    }
 });
 
 test('imports Figma vector nodes as Sprite instead of Graphics', async () => {

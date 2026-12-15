@@ -2,12 +2,32 @@
 
 > 文档类型：插件架构、实现约束、故障记录与维护手册  
 > 适用版本：Cocos Creator 3.8.7  
-> 当前插件版本：`1.0.74`
+> 当前插件版本：`1.0.79`
 > 当前文档状态：持续维护  
-> 最近审计：2026-11-18
+> 最近审计：2026-12-14
 > 维护原则：后续每次代码修改前先检查本文档，修改后必须更新“变更记录”“已知问题”和相关实现章节。
 
 ## 1. 文档目的
+
+### 2026-12-14 · `1.0.79` 手动导入空节点
+
+- 单个节点的「导入方式」新增「空节点」。只有按节点明确选择才生效，默认分析及三种预设均不会启用。保留节点名和画框，跳过自身视觉、组件引用及全部子层，支持批量界面独立设置。
+
+### 2026-12-14 · `1.0.78` 独立存储插件来源记录
+
+- Frame Prefab 同步映射和需要追踪的图片来源按资源 UUID 存入项目根目录的 `figma-data`，与 `assets` 同级。旧 Meta 中的 `userData.figmaImporter` 只作迁移读取。Creator 原生图片导入配置仍由 AssetDB 保存。
+
+### 2026-12-04 · `1.0.77` 默认图片资源目录
+
+- 图片默认写到 `assets/figma-importer/texture`。主进程与面板复用默认设置，首次加载的输入框显示相同路径。已有项目保存的路径继续生效。
+
+### 2026-11-26 · `1.0.76` 移除手动 ScrollView 类型
+
+- 节点类型下拉框及 MCP 节点更新使用可手动设置的类型。旧 `scrollView` 覆盖按 `auto` 解析，保留原导入方式及节点名。Figma 明确的滚动溢出仍走原有自动映射。
+
+### 2026-11-18 · `1.0.75` 默认展开更多设置
+
+- 面板初次加载后，导入确认步骤默认显示「更多设置」中的配置。仍可通过标题手动收起和展开。
 
 ### 2026-11-18 · `1.0.74` 公共 List 间距随关联实例保存
 
@@ -324,6 +344,7 @@ source/
 │  ├─ slicing.ts                   三宫/九宫格边界识别
 │  └─ url.ts                       Figma URL/file key/node id 解析
 ├─ importer/
+│  ├─ figma-data.ts                项目独立记录、UUID 校验、原子替换与回读
 │  ├─ assets.ts                    资源写入、同名复用、SpriteFrame UUID
 │  ├─ local-resources.ts           本地同名 PNG/JPG/JPEG 搜索（兼容 SVG 查询）
 │  ├─ cache.ts                     哈希键图片缓存
@@ -369,6 +390,7 @@ FIGMA_IMPORTER_KNOWLEDGE_BASE.md   本知识库（本文档）
 | 动作 | 含义 | 是否遍历子节点 |
 |---|---|---|
 | `generate` | 生成可编辑 Cocos 节点/组件 | 是，容器通常保留层级 |
+| `empty` | 手动保留当前节点的名称和画框，仅生成 Node 和 UITransform | 否 |
 | `render` | 当前节点及其子树导出为一张 PNG，绑定 Sprite | 否，子树不单独生成 |
 | `transform` | 只更新映射节点的几何/可见性 | 按已有节点更新 |
 | `ignore` | 忽略当前节点及其整棵子树 | 否 |
@@ -412,9 +434,10 @@ FIGMA_IMPORTER_KNOWLEDGE_BASE.md   本知识库（本文档）
 
 ### 6.2 节点动作决策
 
-智能默认决策在 `analyzer.ts`，优先级和规则如下。主进程的 `decisionForNode()` 只会对未选择 `ignore` 的 TEXT 与矢量动作再次收紧；隐藏状态与节点导入策略相互独立：
+智能默认决策由 `analyzer.ts` 生成。隐藏状态和节点导入策略独立。下列自动规则适用于未手动选择「空节点」的节点。
 
-- `TEXT` 除显式 `ignore` 外始终为 `generate`，导入为 Cocos `Label`，不导出文字切图；
+- 显式 `empty` 优先于该节点的文字、矢量、Export、切片、蒙版和 Prefab 引用。规划器与面板共用 `ancestorsOfEmptyNodes`，保留到达空节点所需的祖先结构。外层显式忽略、整层图片、更新、另一个空节点以及 Prefab 引用仍阻断后代。关闭隐藏图层导入时，隐藏节点仍跳过。
+- `TEXT` 除显式 `ignore` 和 `empty` 外按 `generate` 处理，保留可编辑文字。
 - Figma 隐藏节点与可见节点使用相同的文字、矢量、容器、Export、三/九宫、本地资源和 PNG 决策；节点及其可生成子树照常进入 SceneSpec，Cocos 仅把该节点自身设置为 `active=false`（Inactive）；
 - 隐藏父节点默认保留完整子树，子节点各自保留 Figma 可见性。可见父节点不会自动折叠或通过同名母资源提升吞掉隐藏后代，避免丢失可独立启用的 Inactive 状态边界；显式 `ignore` 和显式 PNG 整层仍按用户选择阻断后代；
 - 非 `TEXT` 节点只要原始 `exportSettings` 是非空数组，就视为设计者显式指定的资源边界，智能模式默认 `render` 为 PNG 整层并抑制其设计子树；隐藏状态不取消该 Export 规则；
@@ -444,6 +467,8 @@ FIGMA_IMPORTER_KNOWLEDGE_BASE.md   本知识库（本文档）
 - 每个节点可以显示规划原因和折叠摘要，例如“保留语义容器”“折叠单图片子层”“提升背景子层”；风险警告单独展示，不与正常策略原因混用。
 
 ### 6.3 资源准备
+
+遇到 `empty` 后跳过自身和后代资源，不解析 Prefab 引用、不下载图片、不复用同名图片，也不创建文字或蒙版。生成的 `SceneNodeSpec` 只带名称、原始身份、几何与显隐，`kind=node`、`flattenBoundary=true`，没有折叠别名和子节点。旧关联实例从宿主移除，源 Prefab 不变。
 
 `buildAssets()` 按节点策略收集 PNG 请求、渐变请求和本地资源命中：
 
@@ -498,13 +523,13 @@ Frame 链接的 Prefab 流程是当前最重要的特殊路径：
 2. 首次导入通过公开 `asset-db:create-asset` 写入 Cocos 3.8.7 最小有效 Prefab；同源再次导入复用原 UUID。Frame 改名或 Prefab 目录变化时通过 `move-asset` 保持 UUID；目标路径被其他资源占用时拒绝覆盖；
 3. 调用 `asset-db:open-asset` 后轮询 Scene Script，只有 `queryMode() === 'prefab'`、当前资源 UUID 和根节点 fileId 全部匹配才允许开始；
 4. 切换前若当前场景/Prefab 已脏，或打开后目标 Prefab 已脏，均阻断并提示用户先处理，避免 Cocos 弹出保存询问。握手前不会调用 `importDocument`，所以导入前选中的场景或 Prefab 不会被写入、删除或作为中转；
-5. Scene Script 把 Meta 中的 Figma 节点哈希映射解析为 `PrefabInfo.fileId`，再映射到本次会话的 runtime UUID；节点改名、移动或换父级时复用原 Node，因此 fileId、外部引用和手工脚本保持；
+5. 主进程从独立记录解析 Figma 节点哈希到 `PrefabInfo.fileId` 的映射，Scene Script 再定位本次会话的 runtime UUID。节点改名、移动或换父级时复用原 Node，保留 fileId、外部引用和手工脚本。
 6. Figma 管理的兄弟节点按设计顺序排列；手工兄弟保持彼此相对顺序。删除 Figma 节点时只清理上一代精确声明的受管 fileId，手工后代迁移到存活父节点；清理后重新计算 Layout/ScrollView，避免已删除节点继续影响布局；待删除节点含手工组件时 fail-closed；
-7. 新节点、组件及 `view/content` 等辅助节点分别记录精确所有权。Meta 仅存来源/节点 SHA-256、fileId 和所有权集合，不存 Token、明文 fileKey 或 nodeId；
-8. 保存前再次验证仍在同一 Prefab，使用 `scene:save-scene` 保存并等待 dirty 清零；Meta 写入会重导入并逐字验证记录。若保存后 Meta 写入中断，Project Profile 中的 pending 记录会在下次导入前自动恢复；
+7. `figma-data/prefabs/<UUID>.json` 保存来源和节点的 SHA-256、fileId、节点/组件/辅助节点所有权及嵌套实例关联。记录不包含 Token、明文 fileKey 或 nodeId。
+8. 保存前再次验证仍在同一 Prefab，使用 `scene:save-scene` 保存并等待 dirty 清零。审计磁盘 fileId、原生资源身份和旧记录后，原子替换独立文件并回读校验。初次创建或保存后记录写入中断时，使用 Project Profile 中的 pending 记录核对来源、UUID、根节点和磁盘 fileId，匹配后再恢复。写入独立记录无需重新导入 Prefab。
 9. 成功后清空节点选择并选中已打开的目标 Prefab。旧 `scene:create-prefab`、当前场景临时根、残影清理和 linked Frame runtime `nodeMaps` 路径已移除。
 
-迁移说明：旧版本创建但没有 `userData.figmaImporter` 来源记录的同名 Prefab 无法安全证明来源，当前版本会拒绝静默接管；需要先移动或重命名该旧资源，再执行首次导入。
+单项导入与批量预检均优先读取独立文件。仅文件不存在时兼容旧 `userData.figmaImporter`，成功同步后按 UUID 保存新记录。没有可信记录或来源冲突时拒绝接管同名 Prefab。
 
 ## 7. Cocos 组件映射
 
@@ -529,7 +554,7 @@ Frame 链接的 Prefab 流程是当前最重要的特殊路径：
 
 ### 8.1 资源输出目录
 
-`assetFolder` 是项目 `assets` 下的相对目录。输出资源直接写入该目录，不再按节点随机追加文件夹。文件名由 Figma 节点名清理得到。
+`assetFolder` 是项目 `assets` 下的相对目录，默认 `figma-importer/texture`。输出资源直接写入所选目录。文件名由 Figma 节点名清理得到。
 
 ### 8.2 Prefab 输出目录
 
@@ -570,6 +595,12 @@ Frame 链接的 Prefab 流程是当前最重要的特殊路径：
 
 Project Profile 的 `fontMap` 是保存依据。已保存 URL 暂未出现在字体索引中时补占位 option，读设置保留未显示 family，字体 change 只修改该 family。显式空字符串代表不映射，无键才自动建议。切 Frame 更新选项前捕获当前设置，resolveFonts 跳过空引用。
 
+### 8.7 项目根目录的 figma-data
+
+以 `Editor.Project.path` 为根，`prefabs` 和 `images` 分目录保存。主资源 UUID 规范化后作为文件名，JSON 包含 `version`、`kind`、`uuid`、`record`。读取检查目录、文件类型和记录身份，不能通过链接跳转。写入复用 `atomicReplaceWithin`，回读字节一致后才视为完成。仅在写入时建目录。
+
+图片的 `AssetWriter.resolve` 和 `existingForSource` 沿用来源哈希、内容校验、配置、独占更新及 pending 恢复。扫描以现有图片的原生 UUID 为准，按需读取 `figma-data/images/<UUID>.json`。普通同名图片不增加来源索引。原生 SpriteFrame 类型、切片边距、裁剪与图集设置继续保存至 Creator Meta。导入结果检查记录独立文件的存在性和哈希，清理前一并备份，实际删除前复核。清理后保留独立记录，没有对应图片的记录不参与图片复用。
+
 ## 9. Token 安全模型
 
 `TokenVault` 是唯一允许接触 Token 明文的模块。
@@ -594,9 +625,9 @@ Project Profile 的 `fontMap` 是保存依据。已保存 URL 暂未出现在字
 - `nodeMaps`：Figma file key → Figma node id → Cocos node UUID 的增量更新映射；折叠来源允许多个 Figma ID 指向同一 UUID；
 - `nodeOverrides`：Figma file key → Figma node id → 显式动作、Cocos 类型、九宫选项和可选的已清洗 Cocos 节点名。只保存用户改动；仅改名的记录保持 `explicit: false`，不会改变智能策略。读取时执行名称清洗、类型与旧动作归一；写入时只替换当前已读取 Frame 的节点范围，同一 Figma 文件中其他 Frame 的配置不会被“智能”清空。
 - `prefabBindingsV1`：Frame 来源 SHA-256 → Prefab UUID；用于 Frame 改名、目录变化和资源移动后继续定位同一资产；
-- `pendingPrefabSyncV1`：保存成功但 Meta 记录尚未确认时的短期恢复记录，只包含来源哈希、Prefab UUID、fileId 和所有权集合。
+- `pendingPrefabSyncV1` 保存独立记录提交前的短期恢复信息，包含 Prefab UUID 及本次同步记录。
 
-Frame Prefab 不使用 runtime `nodeMaps`；其节点映射保存在 Prefab Meta 的 `userData.figmaImporter` 中，Figma 节点身份为 SHA-256 键。普通场景导入继续使用 `nodeMaps`。
+Frame Prefab 的节点映射保存在 `figma-data/prefabs`，Figma 节点身份为 SHA-256 键。普通场景导入继续使用 `nodeMaps`。
 
 ### 10.2 主进程消息
 
@@ -635,21 +666,34 @@ MCP 不直接调用 `methods[method]`，而是由 `FigmaImporterMcpApi` 显式�
 - 面板内部内容不足时必须支持纵向滚动；
 - 项目面板字体保持可读尺寸，不用过小字号压缩信息；
 - 导入倍率、资源输出目录、Prefab 目录和本地资源目录分组展示；
+- 导入确认步骤的「更多设置」在面板初次加载时默认展开，用户可手动收起；
 - 字体映射采用“Figma 字体 → 项目字体”下拉选择，自动匹配后允许手动覆盖；
 - 导入按钮显示资源阶段、场景阶段和完成状态；
 - Frame Prefab 导入后提示“已创建并打开预制体”；
 - 不再显示“导入到当前选中节点”选项；
 - 矢量节点在树中显示“PNG Sprite”，避免误解为父层整层合并；
 - 子树压平只显示“PNG 整层”，不再提供结果相同的“合并子树”选项；
-- 导入方式菜单不随下方节点类型筛选。PNG 整层只显示 `Sprite` / `Button`；切回“生成”恢复 Node/Layout/ScrollView 等类型及已有公共 List 选择；
+- 导入方式菜单不随下方节点类型筛选。PNG 整层只显示 `Sprite` / `Button`；切回“生成”恢复 Node、Layout 等类型及已有公共 List 选择。自动识别的 ScrollView 在下拉框中显示「自动」；
 - 可编辑的生成节点提供 `Label` / `RichText` 等适用类型；RichText 需要用户明确选择，不通过节点视觉外观猜测；
-- `ignore` 明确忽略整棵子树；九宫/三宫勾选会在面板有效动作中强制 PNG 并抑制后代，避免界面统计与实际 SceneSpec 不一致；
+- `ignore` 忽略整棵子树。`empty` 保留当前节点，显示按比例绘制的虚线画框和说明，隐藏类型及切片控件。两者都跳过子层，并优先于当前节点的默认三/九宫策略。
 - 节点行显示统一规划器给出的策略原因和折叠摘要；原有分析风险继续以独立警告行展示，原因与警告均进入悬浮提示；
 - 错误提示必须包含可定位的阶段和资源路径，但不能泄露 Token。
 
 批量列表、预览与激活的面板异步依赖：移除当前 Frame 时先将最新列表排入 `batchSyncTask`，再激活下一项；激活、重新读取、导入前统一等待列表同步与已有预览。若上次同步失败，待已有请求结束后重新提交当前最新列表一次，确认成功才继续。不得仅清除 `batchSyncError` 而未保存列表，也不得通过清除主进程操作锁实现恢复。
 
 ## 12. 已知问题与诊断手册
+
+选择「空节点」后仍看到原内容时，先核对 Creator 的运行版本，再检查外层是否手动设置了整层图片或引用了 Prefab。空节点只移除导入器管理的内容，手工子节点会保留。若待删除的已映射子节点带有手工脚本，需先移走脚本再重试。旧图片资产不会自动删除。
+
+升级至 `1.0.78` 后，建议把 `figma-data` 和相应资源一起提交、备份、还原。历史 Meta 中的记录保留原样，迁移后可能已经过时。独立记录损坏时会阻断更新，应从同一版本恢复文件。请勿删除或重新生成原生 Meta。旧资源已有的节点缺失或手工改动不会通过更换记录目录自动修复。
+
+Windows PowerShell 子进程若找不到 `Get-FileHash`，检查 `PSModulePath` 是否指向系统 WindowsPowerShell 模块目录。本次仅在当前命令进程内设置该目录。PowerShell 下用 `npm.cmd run deploy:local -- -VerifyOnly` 透传参数，并核对命令回显包含 `-VerifyOnly`。本机的 `npm.ps1` 会吞掉分隔符，导致预期的仅暂存操作实际执行完整部署。
+
+`1.0.77` 将新项目的图片资源目录默认设为 `assets/figma-importer/texture`。升级后看到原目录时，检查面板第 3 步保存的项目设置。
+
+`1.0.76` 起，旧版强制 ScrollView 类型按「自动」处理。普通 Figma 容器按当前设计属性生成；此前已导入的实例需重新导入，才能用现有增量逻辑更新旧的滚动辅助层。
+
+`1.0.75` 起，「更多设置」在第 3 步默认展开，便于核对本地目录和字体映射。若打开就折叠，先确认 Creator 已完整重启并加载新版扩展。
 
 公共 List 间距取选中节点自身的固定自动布局间距。没有固定值时使用模板默认值。导入结果若提示间距无法同步，核对清单所选 Prefab 的 List 组件、轴向设置和原生属性覆盖。若整个 Manager 已被覆盖，插件会提示冲突，需要在实例上确认现有设置。
 
@@ -832,7 +876,7 @@ Cocos Creator 3.8.7 的 `ScrollView.content` 类型是 `Node`，而 `ScrollView.
 
 ### 12.11 带 `list` 名称的普通容器整体偏移半宽/半高
 
-历史智能规则会仅凭 `list_` / `scroll_` 名称把普通 Frame 或 Instance 改造成 ScrollView，再把左上锚点的 view 放在中心锚点父节点的 `(0, 0)`，导致整个子树向右、向下偏移半个视口尺寸。当前规则只接受 Figma 已知的滚动方向枚举；`NONE`、未知值、`clipsContent` 和名称都不会自动改变结构。实际 ScrollView 的 view/content 也已改为中心锚点并保留左上边界，因此手动选择 ScrollView 时不会再次出现同类偏移；增量导入会清除旧误判或旧报错中留下的空 view/content、`__FigmaContent` 辅助层。
+历史智能规则会仅凭 `list_` / `scroll_` 名称把普通 Frame 或 Instance 改造成 ScrollView，再把左上锚点的 view 放在中心锚点父节点的 `(0, 0)`，导致整个子树向右、向下偏移半个视口尺寸。当前规则只接受 Figma 已知的滚动方向枚举；`NONE`、未知值、`clipsContent` 和名称都不会自动改变结构。自动生成的 ScrollView 使用中心锚点并对齐 view/content 的左上边界。增量导入会清除旧误判或旧报错中留下的空 view/content、`__FigmaContent` 辅助层。
 
 ### 12.12 结构化资源节点为何自动变成 PNG 整层
 
@@ -869,6 +913,16 @@ Round-trip 区域与普通导入按钮保持代码隔离；首次 Pair 只建立
 - 本轮仍遵循“不自动生成 `cc.Widget`”的既有约束；目标 Prefab 中已有的 Widget 或自定义组件不能作为 Figma 自动推断结果。
 
 ## 13. 测试与质量门禁
+
+`1.0.79`（2026-12-14）完整 `npm test` 780/780 通过，含 Creator 与 MCP 构建及分发检查。用 `node scripts/verify-batch-ui.js` 在 650px、420px 宽度检查编译后的面板，验证空画框预览、切片切换、批量界面隔离和提交内容。测试使用模拟的 Creator 和 Figma 接口，未在业务工程实际导入。
+
+`1.0.78`（2026-12-14）完整 `npm test` 760/760 通过，含 Cocos 和 MCP 构建及分发检查。临时工程覆盖新建、旧记录迁移、清空本地绑定后重导、初次创建和保存后写入失败恢复、异源及损坏阻断、图片复用与清理备份、目录边界。AJ 工程只读检查中，77 份历史记录均可解析，75 个现存 Prefab 的根 fileId 全部匹配。按保存后完整审计，8 个全部匹配，67 个原有记录与部分节点或组件已不一致，另有 2 份旧 Meta 没有对应文件。未修改这些资源，未在运行中的 Creator 执行实际导入。
+
+`1.0.77` 本轮验证状态（2026-12-04）：完整 `npm test` 744/744，覆盖默认图片路径和已保存路径。Cocos 和 MCP 分发检查、真实浏览器面板回归通过。AJ 扩展已同步，核对 68 个运行文件哈希。
+
+`1.0.76` 本轮验证状态（2026-11-26）：完整 `npm test` 743/743，Cocos 和 MCP 分发检查及真实浏览器面板回归通过。测试覆盖下拉选项、旧覆盖保留其它设置、自动识别及 MCP 查询与更新类型。AJ 扩展已同步并核对 68 个运行文件哈希。
+
+`1.0.75` 本轮验证状态（2026-11-18）：完整 `npm test` 741/741，Cocos 和 MCP 分发检查通过。`node scripts/verify-batch-ui.js` 验证第三步默认展开、手动收起再展开和 650/420px 面板布局。AJ 现有扩展已同步，`deploy:local -- -VerifyOnly` 核对 68 个运行文件哈希。
 
 `1.0.74` 本轮验证状态（2026-11-18）：完整 `npm test` 741/741，Cocos 和 MCP 分发检查通过。用 AJ 源资产核对 7 个模板的字段路径和归属。在隔离 Creator 3.8.7 工程中，普通脚本字段与嵌套 Manager 字段在保存重开后保留 `38/17`，缺值回源的后续保存重开为 `40/6`，源 Prefab 和 Meta 哈希一致。AJ 扩展已同步并核对 68 个运行文件哈希，项目原 `Panel.prefab` 待用户重启 Creator 后重新导入验收。
 
@@ -910,7 +964,7 @@ npm test
 - 统一 import planner 的角色识别、单图片/单文字折叠、Button 背景提升、冲突时保守降级以及 `panel_view` 语义保留；
 - 折叠 `SceneNodeSpec` 的子资源引用、`aliasFigmaIds`/`flattenBoundary` 生成和面板原因/警告摘要；
 - Scene 中折叠别名共用 UUID、背景提升保留语义/手工兄弟、分层与折叠反复切换无残留或重复节点；
-- Frame Prefab 来源哈希不泄露明文、最小 Prefab 序列化、Meta 合并/fail-closed，以及 runtime UUID 全部变化后仍按 fileId 原地复用、改名、换父和保留手工脚本/子节点；
+- Frame Prefab 来源哈希不泄露明文、最小 Prefab 序列化、独立来源记录与旧 Meta 兼容读取，以及 runtime UUID 全部变化后仍按 fileId 原地复用、改名、换父和保留手工脚本/子节点。
 - RichText 可编辑占位和渲染组件互斥；节点策略/名称覆盖按 Figma file key 隔离、输入清洗、恢复与清空；
 - 节点名覆盖写入 SceneNodeSpec、仅改名不改变策略，以及被改名子节点不会被自动折叠或本地资源母节点提升吞并；
 - 分层节点改为 PNG 整层时的旧映射子节点清理与手工子节点保留；
@@ -1002,7 +1056,7 @@ npm test
 | Frame Prefab-first + fileId 增量同步 | runtime UUID 会在重开后变化，临时场景根会污染当前场景 | 先创建/打开/握手目标 Prefab；同源复用资产 UUID，节点按 PrefabInfo.fileId 原地更新 |
 | 同名资源复用首个命中 | 避免后缀泛滥和重复资源 | 确定性查找，不追加随机名 |
 | ScrollView 使用标准三层结构 | 与 Cocos 常用结构兼容 | ScrollView → view → content，三层均为中心锚点 |
-| ScrollView 智能识别只接受已知滚动枚举 | 名称、裁剪和未知属性不代表交互滚动，误判会改写层级和坐标 | 横向、纵向或双向滚动枚举才自动映射；其余可手动选择 |
+| ScrollView 自动识别使用已知滚动枚举 | 误判会改写层级和坐标 | Figma 横向、纵向或双向滚动枚举触发自动映射 |
 | 仅收口全非结构化纯视觉子树 | 单个默认命名装饰层不足以证明整个容器没有运行时结构，激进收口会误伤 `panel_view` | 非根严格 snake_case 容器只有在全部有效直接子层均非结构化、子树无可编辑/运行时边界且确有视觉内容时才 PNG 整层 |
 | 用统一规划器表达语义与折叠 | 分散在分析器、面板和 Scene 的重复推断容易产生显示与实际导入不一致 | `NodeImportPlan` 统一输出角色、原因、最终类型和折叠来源，三端消费同一结果 |
 | 安全提升视觉子层 | `img/txt` 包装层和 Button 背景应减少无价值层级，但不能破坏坐标、组件或增量更新 | 满足几何/变换/组件约束才折叠；`aliasFigmaIds` 与 `flattenBoundary` 保证分层↔折叠可逆且不留残影 |
@@ -1022,6 +1076,29 @@ npm test
 | Round-trip 面板暂时关闭但不删除实现 | 当前优先稳定单向导入，同时保留后续恢复双向能力 | 模板功能开关设为关闭，卡片隐藏且不可交互；主进程消息、协议、ledger 与测试继续保留 |
 
 ## 16. 变更记录
+
+### 2026-12-14 · `1.0.79` · 手动选择空节点
+
+- 在「调整节点」的「导入方式」里逐节点选择「空节点」。默认策略和预设不自动选择该选项。沿用既有节点覆盖的保存范围，MCP 支持按节点显式设置和查询 `empty`。
+- 面板保留节点名输入和画框预览。导入规划、资源收集、Prefab 预检和场景脚本均跳过原内容与子树。增量导入清理旧生成组件、旧折叠别名和受管后代，保护手工内容及源 Prefab。
+- 完整 `npm test` 780/780 和浏览器面板验证通过。已同步至 AJ 工程扩展目录，`npm.cmd run deploy:local -- -VerifyOnly` 复核 69 个运行文件的 SHA-256 一致。未操作 AJ 业务资产，完整重启 Creator 后再导入。
+
+### 2026-12-14 · `1.0.78` · 插件同步记录移至项目根目录的 figma-data
+
+- 主进程、Prefab 同步、图片写入和导入结果检查共用独立存储。保留原生 UUID、增量映射、引用实例、误覆盖保护和中断恢复，停止在资源 Meta 新增或更新插件字段。
+- 首次使用旧记录时按需迁移，不批量清理项目资产。完整 `npm test` 760/760，AJ 扩展已同步并以 `-VerifyOnly` 独立核对 69 个运行文件的 SHA-256。业务资产仅做只读样本检查。部署后运行中的 Creator 仍报告 1.0.77，需完整重启再导入。
+
+### 2026-12-04 · `1.0.77` · 默认图片存放到 texture 子目录
+
+- 将图片资源的默认路径设为 `figma-importer/texture`，已有项目继续使用其保存的路径。
+
+### 2026-11-26 · `1.0.76` · 移除手动 ScrollView
+
+- 删除节点类型里的 ScrollView 选项，统一主进程和 MCP 的手动类型校验。旧覆盖迁移到自动类型，查询仍能报告自动识别的结果。
+
+### 2026-11-18 · `1.0.75` · 更多设置默认展开
+
+- 设置折叠区初始打开，保留原生手动切换。摘要只显示本地目录和字体映射的数量。
 
 ### 2026-11-18 · `1.0.74` · 持久化公共 List 间距
 

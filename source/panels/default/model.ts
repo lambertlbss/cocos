@@ -6,7 +6,7 @@ import {
     normalizeImportAction,
 } from '../../import-actions';
 import type { ImportAction, NodeKind, TreeNodeDto } from '../../types';
-import { normalizeFigmaSliceDecision } from '../../figma/import-planner';
+import { ancestorsOfEmptyNodes, normalizeFigmaSliceDecision } from '../../figma/import-planner';
 import { hiddenLayerIds } from '../../import-visibility';
 import { commonListPrefabForUrl } from '../../common-list';
 
@@ -16,10 +16,19 @@ export function applyCommonListPreview(
     preferredActions: ReadonlyMap<string, ImportAction>,
     selections: ReadonlyMap<string, string>,
     explicitIds: ReadonlySet<string> = new Set(),
+    importHiddenLayers = true,
 ): { tree: TreeNodeDto[]; preferredActions: Map<string, ImportAction>; selectedIds: Set<string> } {
     const actions = new Map(preferredActions);
     const selectedIds = new Set<string>();
-    if (!selections.size) return { tree: roots, preferredActions: actions, selectedIds };
+    const hasEmpty = [...explicitIds].some((id) => actions.get(id) === 'empty');
+    if (!selections.size && !hasEmpty) return { tree: roots, preferredActions: actions, selectedIds };
+    const hidden = hasEmpty ? hiddenLayerIds(roots, importHiddenLayers) : new Set<string>();
+    const emptyAncestors = hasEmpty ? ancestorsOfEmptyNodes(roots, (node) => ({
+        action: hidden.has(node.id) ? 'ignore' : actions.get(node.id) ?? smartActionForNode(node),
+        explicit: explicitIds.has(node.id),
+        nineSlice: node.patchCandidate,
+    }), (node) => node.reason === 'prefab-reference'
+        || (actions.get(node.id) === 'generate' && Boolean(commonListPrefabForUrl(selections.get(node.id))))) : new Set<string>();
     const visit = (node: TreeNodeDto, blocked: boolean): { node: TreeNodeDto; selected: boolean } => {
         const action = normalizeImportAction(actions.get(node.id) ?? smartActionForNode(node));
         const remembered = commonListPrefabForUrl(selections.get(node.id));
@@ -41,11 +50,12 @@ export function applyCommonListPreview(
             Object.assign(clone, { action: 'generate', kind: 'commonList', commonListPrefab: prefab.url,
                 patchCandidate: false, sliceMode: undefined, renderSubtree: false, fold: undefined,
                 absorbedNodeIds: undefined });
-        } else if (selected && !blocked && !explicitIds.has(node.id)) {
+        } else if (!blocked && !explicitIds.has(node.id) && (selected || (emptyAncestors.has(node.id)
+            && (action === 'render' || node.patchCandidate || node.fold)))) {
             actions.set(node.id, 'generate');
             Object.assign(clone, { action: 'generate', patchCandidate: false, sliceMode: undefined,
                 renderSubtree: false, fold: undefined, absorbedNodeIds: undefined, reason: 'default-generate',
-                warning: '内部已选择公共 List 预制体，保留节点结构' });
+                warning: selected ? '内部已选择公共 List 预制体，保留节点结构' : undefined });
         }
         return { node: clone, selected };
     };
@@ -59,6 +69,7 @@ export interface NodeStrategySummary {
 
 const REASON_LABELS: Record<NonNullable<TreeNodeDto['reason']>, string> = {
     ignored: '节点已忽略',
+    'empty-node': '只保留节点名和画框，不导入自身内容或子节点。',
     'prefab-reference': '引用项目已有 Prefab',
     'root-structure': '保留根节点结构',
     'manual-export': 'Figma Export 资源边界',
@@ -112,7 +123,8 @@ export function rerenderPreservingScroll(
 }
 
 export function smartActionForNode(node: TreeNodeDto): ImportAction {
-    const inferred = normalizeImportAction(node.action);
+    // Only a saved or newly selected per-node override may choose an empty frame.
+    const inferred = node.action === 'empty' ? 'generate' : normalizeImportAction(node.action);
     if (node.reason === 'prefab-reference' && inferred !== 'ignore') return 'generate';
     if (node.patchCandidate) return normalizeFigmaSliceDecision({ action: inferred, kind: node.kind, nineSlice: false }, true).action;
     const renderSubtree = Boolean(node.renderSubtree) || (node.action as unknown) === 'merge';
@@ -138,19 +150,22 @@ export function defaultNineSliceIds(roots: TreeNodeDto[]): Set<string> {
 }
 
 export function actionOptionsForNode(node: TreeNodeDto): Array<[ImportAction, string]> {
+    const empty: [ImportAction, string] = ['empty', '空节点'];
     if (!commonListPrefabForUrl(node.commonListPrefab)) {
-        if (node.reason === 'prefab-reference') return [['ignore', '忽略'], ['generate', '引用 Prefab']];
-        if (node.patchCandidate) return [['ignore', '忽略'], ['render', 'Figma 三/九宫']];
+        if (node.reason === 'prefab-reference') return [['ignore', '忽略'], ['generate', '引用 Prefab'], empty];
+        if (node.patchCandidate) return [['ignore', '忽略'], ['render', 'Figma 三/九宫'], empty];
     }
     return [
         ['ignore', '忽略'],
         ['generate', '生成'],
         ['render', isVectorNodeType(node.type) ? 'PNG Sprite' : 'PNG 整层'],
         ['transform', '更新'],
+        empty,
     ];
 }
 
 export function kindOptionsForAction(action: ImportAction): Array<[NodeKind, string]> {
+    if (action === 'empty') return [['node', 'Node']];
     if (action === 'render') {
         return [
             ['sprite', 'Sprite'],
@@ -164,7 +179,6 @@ export function kindOptionsForAction(action: ImportAction): Array<[NodeKind, str
         ['label', 'Label'],
         ['richText', 'RichText'],
         ['button', 'Button'],
-        ['scrollView', 'ScrollView'],
         ...(action === 'generate' ? [['commonList', '公共 List 预制体'] as [NodeKind, string]] : []),
         ['layout', 'Layout'],
     ];
@@ -173,7 +187,9 @@ export function kindOptionsForAction(action: ImportAction): Array<[NodeKind, str
 export function strategySummaryForNode(
     node: TreeNodeDto,
     explicit = false,
+    action = node.action,
 ): NodeStrategySummary {
+    if (action === 'empty') return { strategy: REASON_LABELS['empty-node'] };
     const commonList = commonListPrefabForUrl(node.commonListPrefab);
     if (commonList && node.action === 'generate' && node.kind === 'commonList') return { strategy: `公共 List 预制体 · ${commonList.name}`,
         warning: '引用项目已有预制体，原设计子节点不再单独导入' };
@@ -200,6 +216,7 @@ export function effectiveKindForNode(
     action: ImportAction,
     nineSlice = false,
 ): NodeKind {
+    if (action === 'empty') return 'node';
     if (selectedKind === 'commonList' && action !== 'generate') {
         return action === 'render' || nineSlice || node.patchCandidate ? 'sprite' : 'node';
     }
@@ -227,10 +244,13 @@ export function resolveEffectiveActions(
         const requested = normalizeImportAction(preferredActions.get(node.id) ?? smartActionForNode(node));
         const commonList = requested === 'generate' && node.kind === 'commonList'
             ? commonListPrefabForUrl(node.commonListPrefab) : undefined;
-        let preferred = requested !== 'ignore' && forcedRenderIds.has(node.id) ? 'render' : requested;
-        if ((commonList || node.reason === 'prefab-reference') && preferred !== 'ignore') preferred = 'generate';
-        preferred = normalizeFigmaSliceDecision({ action: preferred, kind: node.kind,
-            nineSlice: forcedRenderIds.has(node.id) }, node.patchCandidate).action;
+        let preferred = requested;
+        if (requested !== 'ignore' && requested !== 'empty') {
+            if (forcedRenderIds.has(node.id)) preferred = 'render';
+            if (commonList || node.reason === 'prefab-reference') preferred = 'generate';
+            preferred = normalizeFigmaSliceDecision({ action: preferred, kind: node.kind,
+                nineSlice: forcedRenderIds.has(node.id) }, node.patchCandidate).action;
+        }
         const descendantHasProtectedBoundary = (child: TreeNodeDto): boolean =>
             explicitIds.has(child.id)
             || renamedIds.has(child.id)

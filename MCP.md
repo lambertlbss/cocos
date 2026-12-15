@@ -115,8 +115,9 @@ args = [
 
 - `documentSessionId`：只能使用 `figma_importer_fetch_document` 本次返回的值。重新读取、插件重载或切换项目后，旧值及其分页 cursor 会失效。
 - `operationId`：8–128 字符，只允许字母、数字、点、下划线、冒号和连字符。同一次导入的超时复查必须复用原 ID；文档、设置或节点策略变化后发起新导入必须使用新 ID。
-- `action`：`ignore` 忽略节点及受影响子树；`generate` 生成可编辑 Cocos 结构；`render` 作为 PNG 整层；`transform` 保留变换边界但不生成普通视觉组件。
-- `kind`：可选 `auto`、`node`、`sprite`、`label`、`richText`、`button`、`scrollView`、`layout`、`commonList`。`commonList` 需要同时选定目录中的 `commonListPrefab`。
+- `action` 可选 `ignore`（忽略整棵子树）、`generate`（生成可编辑组件）、`render`（PNG 整层）、`transform`（更新几何和显隐）或 `empty`（空节点）。
+- 仅当用户明确要求将某个节点设为空节点时，才为对应的 `nodeId` 指定 `action: "empty"`。查询时该节点的有效类型为 `node`，`nineSlice` 为 false，子层标记为 `suppressed`。导入仅保留节点名和画框。手动设置过的子层策略仍可在切回分层导入后恢复。
+- `kind`：可选 `auto`、`node`、`sprite`、`label`、`richText`、`button`、`layout`、`commonList`。`commonList` 需要同时选定目录中的 `commonListPrefab`。自动识别的 `scrollView` 可在节点查询里返回和筛选。
 - `settings`：仅允许 `assetFolder`、`prefabFolder`、`scale`、`updateExisting`、`refreshAssets`、`autoSave` 和 `fontMap`；输出目录必须是项目 `assets` 下的相对子目录。
 - 分页查询：`limit` 为 1–200，默认 50；`hasMore=true` 时把 `nextCursor` 原样传给下一次相同查询，不能同时改变过滤条件。
 

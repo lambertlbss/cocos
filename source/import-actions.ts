@@ -1,11 +1,24 @@
 import type { ImportAction, LegacyImportAction, NodeKind } from './types';
 
-const CURRENT_ACTIONS = new Set<ImportAction>([
+export const IMPORT_ACTIONS = [
     'ignore',
     'generate',
     'render',
     'transform',
-]);
+    'empty',
+] as const satisfies readonly ImportAction[];
+
+export function isImportAction(value: unknown): value is ImportAction {
+    return IMPORT_ACTIONS.some((action) => action === value);
+}
+
+export const NODE_OVERRIDE_KINDS = [
+    'auto', 'node', 'sprite', 'label', 'richText', 'button', 'layout', 'commonList',
+] as const satisfies readonly NodeKind[];
+
+export function isNodeOverrideKind(value: unknown): value is typeof NODE_OVERRIDE_KINDS[number] {
+    return NODE_OVERRIDE_KINDS.some((kind) => kind === value);
+}
 
 /** Explicit visual-resource naming convention; other image-role aliases stay editable. */
 export function isMergedResourceName(name: string): boolean {
@@ -21,15 +34,12 @@ export function normalizeImportAction(value: unknown): ImportAction {
     if (value === 'merge' || value === 'svg') {
         return 'render';
     }
-    if (typeof value === 'string' && CURRENT_ACTIONS.has(value as ImportAction)) {
-        return value as ImportAction;
-    }
-    return 'generate';
+    return isImportAction(value) ? value : 'generate';
 }
 
 export function isTerminalAction(value: ImportAction | LegacyImportAction): boolean {
     const action = normalizeImportAction(value);
-    return action === 'render' || action === 'transform';
+    return action === 'render' || action === 'transform' || action === 'empty';
 }
 
 export function blocksDescendants(value: ImportAction | LegacyImportAction): boolean {
@@ -41,6 +51,7 @@ export function kindForImportAction(
     value: ImportAction | LegacyImportAction,
     nineSlice = false,
 ): NodeKind {
+    if (value === 'empty') return 'node';
     if (nineSlice || normalizeImportAction(value) === 'render') {
         return kind === 'button' ? 'button' : 'sprite';
     }
