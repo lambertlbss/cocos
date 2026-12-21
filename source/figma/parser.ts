@@ -12,6 +12,7 @@ import { analyzeTree } from './analyzer';
 
 type UnknownRecord = Record<string, unknown>;
 type ComponentMetadata = NonNullable<DocumentSession['components']>;
+const DEFAULT_NODE_NAME = 'Figma Node';
 
 function record(value: unknown): UnknownRecord {
     return value && typeof value === 'object' ? value as UnknownRecord : {};
@@ -157,7 +158,6 @@ function parseTextStyle(value: unknown): FigmaTextStyle {
         textAlignHorizontal: stringValue(input.textAlignHorizontal, 'LEFT'),
         textAlignVertical: stringValue(input.textAlignVertical, 'TOP'),
         letterSpacing: numberValue(input.letterSpacing),
-        lineHeightPx: numberValue(input.lineHeightPx, numberValue(input.fontSize, 16) * 1.2),
         textAutoResize: stringValue(input.textAutoResize, 'NONE'),
         textTruncation: stringValue(input.textTruncation, 'DISABLED'),
         maxLines: numberValue(input.maxLines),
@@ -248,7 +248,7 @@ export function parseNode(value: unknown, components: ComponentMetadata = {}): F
 
     return {
         id,
-        name: stringValue(input.name, 'Figma Node'),
+        name: stringValue(input.name, DEFAULT_NODE_NAME),
         type: stringValue(input.type, 'FRAME'),
         visible: booleanValue(input.visible, true),
         children: arrayValue(input.children)
@@ -333,6 +333,10 @@ export function parseDocument(
             const metadata = record(raw);
             const entry: NonNullable<DocumentSession['components']>[string] = {};
             if (typeof metadata.key === 'string' && metadata.key.trim()) entry.key = metadata.key.trim();
+            if (typeof metadata.name === 'string') entry.name = metadata.name.trim();
+            if (typeof metadata.componentSetId === 'string' && metadata.componentSetId.trim()) {
+                entry.componentSetId = metadata.componentSetId.trim();
+            }
             if (typeof metadata.remote === 'boolean') entry.remote = metadata.remote;
             if (typeof metadata.description === 'string') entry.description = metadata.description;
             Object.defineProperty(target, id, { enumerable: true, configurable: true,
@@ -364,6 +368,13 @@ export function parseDocument(
         throw new Error('Figma 文件中没有可导入的节点。');
     }
     const collected = collect(roots);
+    // Full-file and Section responses can contain a local definition even if
+    // its metadata lacks a name. Retain it before splitting into frame sessions.
+    for (const node of collected.nodeById.values()) {
+        if (node.type !== 'COMPONENT' || node.name === DEFAULT_NODE_NAME || !node.name.trim()) continue;
+        const entry = components[node.id];
+        if (!entry?.remote && !entry?.name) addComponents({ [node.id]: { name: node.name } });
+    }
     return {
         fileKey,
         fileName,

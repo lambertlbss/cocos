@@ -30547,7 +30547,7 @@ var NODE_OVERRIDE_KINDS = [
 
 // mcp/src/schemas.ts
 var ImportActionSchema = external_exports3.enum(IMPORT_ACTIONS);
-var NodeKindSchema = external_exports3.enum([...NODE_OVERRIDE_KINDS, "scrollView"]);
+var NodeKindSchema = external_exports3.enum(NODE_OVERRIDE_KINDS);
 var CommonListPrefabSchema = external_exports3.enum(COMMON_LIST_PREFABS.map((prefab) => prefab.url)).describe("CommonList 目录中的精确 Prefab URL。仅 generate+commonList 启用引用，其他导入方式保留选择。");
 var DocumentSessionIdSchema = external_exports3.string().trim().min(1).max(256).describe("由 figma_importer_fetch_document 返回的文档会话 ID。");
 var NodeIdSchema = external_exports3.string().trim().min(1).max(256).describe("Figma nodeId，例如 410:5000。");
@@ -30576,7 +30576,7 @@ var ListNodesInputSchema = external_exports3.object({
   search: external_exports3.string().trim().max(256).optional().describe("按 Figma 名、Cocos 名或节点路径搜索。"),
   types: external_exports3.array(external_exports3.string().trim().min(1).max(64)).max(100).optional().describe("可选 Figma 节点类型过滤。"),
   actions: external_exports3.array(ImportActionSchema).max(IMPORT_ACTIONS.length).optional(),
-  kinds: external_exports3.array(NodeKindSchema).max(9).optional(),
+  kinds: external_exports3.array(NodeKindSchema).max(NODE_OVERRIDE_KINDS.length).optional(),
   warningOnly: external_exports3.boolean().default(false),
   depth: external_exports3.number().int().min(0).max(32).default(8),
   limit: external_exports3.number().int().min(1).max(200).default(50),
@@ -30886,7 +30886,7 @@ function registerFigmaImporterTools(server, bridge) {
 
 // mcp/src/server.ts
 var MCP_SERVER_NAME = "figma-importer-cocos-mcp-server";
-var MCP_SERVER_VERSION = "1.0.79";
+var MCP_SERVER_VERSION = "1.0.84";
 function createBridgeClient(options = {}) {
   return new McpBridgeClient(options);
 }

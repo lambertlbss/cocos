@@ -281,13 +281,6 @@ export function inferKind(node: FigmaNode): NodeKind {
     if (node.type === 'TEXT') {
         return 'label';
     }
-    // A name or clipping rectangle is not proof of interactive scrolling.
-    // Only Figma's explicit prototype overflow setting may change the Cocos
-    // hierarchy to ScrollView -> view -> content in automatic mode.
-    const overflowDirection = node.overflowDirection?.trim().toUpperCase() ?? '';
-    if (FIGMA_SCROLL_DIRECTIONS.has(overflowDirection)) {
-        return 'scrollView';
-    }
     if (/(^|_)btn_|button|按钮/i.test(node.name)) {
         return 'button';
     }
@@ -359,6 +352,7 @@ export function hasHiddenDescendant(node: Pick<FigmaNode, 'children'>): boolean 
     return node.children.some((child) => child.visible === false || hasHiddenDescendant(child));
 }
 
+// Preserve editable children during visual merging. A list Prefab requires an explicit selection.
 function hasExplicitScroll(node: FigmaNode): boolean {
     const overflowDirection = node.overflowDirection?.trim().toUpperCase() ?? '';
     return FIGMA_SCROLL_DIRECTIONS.has(overflowDirection);

@@ -58,7 +58,7 @@ test('bundled stdio server initializes, lists the allowlisted tools, and returns
         const listSchema = listed.tools.find((tool) => tool.name === 'figma_importer_list_nodes').outputSchema;
         assert.ok(listSchema.properties.nodes.items.properties.kind.enum.includes('commonList'));
         assert.ok(listSchema.properties.nodes.items.properties.action.enum.includes('empty'));
-        assert.ok(listSchema.properties.nodes.items.properties.kind.enum.includes('scrollView'));
+        assert.ok(!listSchema.properties.nodes.items.properties.kind.enum.includes('scrollView'));
         assert.deepEqual(listSchema.properties.nodes.items.properties.commonListPrefab.enum,
             COMMON_LIST_PREFABS.map(prefab => prefab.url));
         for (const tool of listed.tools) {

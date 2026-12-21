@@ -163,7 +163,7 @@ test('workflow gates future steps and importing until a design is read and setti
     assert.equal(ui.calls('import-selection').length, 0);
 });
 
-test('shows inferred ScrollView as automatic and omits the manual option', async (t) => {
+test('shows a legacy ScrollView as automatic and omits the manual option', async (t) => {
     const document = design();
     document.tree[0].kind = 'scrollView';
     const ui = await panelFixture(t, { initial: { document }, handlers: { 'import-selection': () => ({ created: 1 }) } });

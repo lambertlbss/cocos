@@ -13,7 +13,6 @@ export type NodeKind =
     | 'label'
     | 'richText'
     | 'button'
-    | 'scrollView'
     | 'layout'
     | 'commonList';
 
@@ -136,7 +135,6 @@ export interface FigmaTextStyle {
     textAlignHorizontal?: string;
     textAlignVertical?: string;
     letterSpacing?: number;
-    lineHeightPx?: number;
     textAutoResize?: string;
     textTruncation?: string;
     maxLines?: number;
@@ -257,7 +255,7 @@ export interface DocumentSession {
     tree: TreeNodeDto[];
     fonts: string[];
     /** REST components 元数据；remote 实例必须按发布 key 定位真正母组件。 */
-    components?: Record<string, { key?: string; remote?: boolean; description?: string }>;
+    components?: Record<string, { key?: string; name?: string; componentSetId?: string; remote?: boolean; description?: string }>;
     componentNodes?: Map<string, FigmaComponentGeometry>;
 }
 
@@ -367,7 +365,6 @@ export interface SceneNodeSpec {
         paddingTop: number;
         paddingBottom: number;
     };
-    overflowDirection?: string;
     constraints?: {
         horizontal?: string;
         vertical?: string;

@@ -3,7 +3,7 @@ import { readdir, readFile } from 'fs/promises';
 import { basename, extname, isAbsolute, join, relative, resolve } from 'path';
 import { diagnosticTask } from '../diagnostics';
 import { normalizeCocosUuid } from '../roundtrip/uuid';
-import type { SpriteAssetSpec } from '../types';
+import type { DocumentSession, FigmaNode, SpriteAssetSpec } from '../types';
 import { listFigmaDataIds, readFigmaData, writeFigmaData } from './figma-data';
 import { isPng, prepareNewRaster } from './raster-format';
 
@@ -156,6 +156,34 @@ export function sanitizeAssetName(input: string): string {
         value = `_${value}`;
     }
     return value || 'figma_node';
+}
+
+/** Figma names variants "Property 1=Icon, State=On". Preserve literal '=' in ordinary names. */
+function variantImageName(name: string, inComponentSet: boolean): string {
+    const normalized = name.normalize('NFKC').trim();
+    if (!inComponentSet && !/^(?:property|属性)\s*\d+\s*=/i.test(normalized)) return name;
+    if (!normalized.includes('=')) return name;
+    const fields = normalized.split(/,(?=[^,=]+=)/);
+    const values = fields.map((field) => field.slice(field.indexOf('=') + 1).trim());
+    return values.every(Boolean) ? values.join('_') : '';
+}
+
+/** Resolve the filename only. Import decisions and Cocos nodes keep their own names. */
+export function imageResourceName(
+    node: Pick<FigmaNode, 'type' | 'id' | 'name' | 'componentId'>,
+    components: DocumentSession['components'],
+): string {
+    if (node.type !== 'INSTANCE' && node.type !== 'COMPONENT') return node.name;
+    const id = node.type === 'INSTANCE' ? node.componentId : node.id;
+    const metadata = id && components && Object.prototype.hasOwnProperty.call(components, id)
+        ? components[id] : undefined;
+    if (node.type === 'INSTANCE' && metadata?.name?.trim()) {
+        const name = variantImageName(metadata.name.trim(), Boolean(metadata.componentSetId));
+        // Sanitize component paths before local lookup so "Icons/Shop" matches Icons_Shop.
+        if (name) return sanitizeAssetName(name);
+    }
+    const ownName = variantImageName(node.name, node.type === 'COMPONENT' && Boolean(metadata?.componentSetId));
+    return ownName && ownName !== node.name ? sanitizeAssetName(ownName) : node.name;
 }
 
 export function detectImageExtension(contents: Buffer): RasterImageExtension {

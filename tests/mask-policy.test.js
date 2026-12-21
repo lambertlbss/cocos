@@ -17,11 +17,12 @@ for (const [name, overrides, target, shouldMask, reason, maskType = null] of [
     ['sprite', { sprite: { tiled: true } }, 'node', false, 'rasterized-node'],
     ['transform', { action: 'transform' }, 'node', false, 'not-generated-container'],
     ['text', { figmaType: 'TEXT' }, 'node', false, 'not-container'],
-    ['explicit container', {}, 'node', true, 'explicit-clip-content', 'rectangle'],
-    ['ellipse', { figmaType: 'ELLIPSE' }, 'node', true, 'explicit-clip-content', 'ellipse'],
-    ['scroll owner', { kind: 'scrollView' }, 'node', false, 'delegated-to-scroll-view'],
-    ['root scroll viewport', { isRoot: true, kind: 'scrollView', clipsContent: false }, 'scroll-view', true, 'scroll-view-viewport', 'rectangle'],
-    ['flattened scroll', { kind: 'scrollView', action: 'render' }, 'scroll-view', false, 'not-generated-scroll-view'],
+    ['explicit container', {}, 'node', false, 'container-clipping-disabled'],
+    ['clipped button', { kind: 'button', figmaType: 'INSTANCE' }, 'node', false, 'container-clipping-disabled'],
+    ['ellipse', { figmaType: 'ELLIPSE' }, 'node', false, 'container-clipping-disabled'],
+    ['legacy scroll owner', { kind: 'scrollView' }, 'node', false, 'container-clipping-disabled'],
+    ['scrolling frame', { overflowDirection: 'VERTICAL_SCROLLING' }, 'node', false, 'container-clipping-disabled'],
+    ['tiled rectangle', { action: 'render', figmaType: 'RECTANGLE', sprite: { tiled: true } }, 'tiled-helper', false, 'no-tiled-ellipse'],
     ['ellipse image helper', { isRoot: true, action: 'render', figmaType: 'ELLIPSE', sprite: { tiled: true }, children: [] }, 'tiled-helper', true, 'tiled-ellipse-shape', 'ellipse'],
 ]) {
     test(`Mask policy: ${name}`, () => {

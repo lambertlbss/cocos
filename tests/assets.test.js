@@ -13,9 +13,27 @@ const figmaData = require('../dist/importer/figma-data');
 const {
     AssetWriter,
     detectImageExtension,
+    imageResourceName,
     hasSlicedBorders,
     sanitizeAssetName,
 } = require('../dist/importer/assets');
+
+test('variant image names use property values only where the Figma variant is identifiable', () => {
+    const instance = { id: 'i', type: 'INSTANCE', componentId: 'c', name: 'icon_shop' };
+    const imageName = (name, componentSetId) => imageResourceName(instance, { c: { name, componentSetId } });
+    assert.equal(imageName('Property 1=common_yeqian_fenge'), 'common_yeqian_fenge');
+    assert.equal(imageName(' Property 2 = Icons/Shop.png '), 'Icons_Shop.png');
+    assert.equal(imageName('属性 1＝商店'), '商店');
+    assert.equal(imageName('Property 1=Shop, Property 2=On'), 'Shop_On');
+    assert.equal(imageName('Icon=Shop, State=Off', 'set'), 'Shop_Off');
+    assert.equal(imageName('Property 1=, State=On'), 'icon_shop');
+    assert.equal(imageName('score=100'), 'score=100');
+    assert.equal(imageName('Property 1=img_a=b'), 'img_a=b');
+    const definition = { id: 'c', type: 'COMPONENT', name: 'Property 1=Shop' };
+    assert.equal(imageResourceName(definition, undefined), 'Shop');
+    assert.equal(imageResourceName({ ...definition, type: 'RECTANGLE' }, undefined), definition.name);
+    assert.equal(instance.name, 'icon_shop');
+});
 
 test('keeps readable Figma node names in imported asset URLs', () => {
     const writer = new AssetWriter('figma-importer');

@@ -105,7 +105,7 @@ function setup(t, options = {}) {
         const nodeById = new Map();
         const visit = (item) => { nodeById.set(item.id, item); item.children.forEach(visit); };
         roots.forEach(visit);
-        return buildAssets({ fileKey, roots, nodeById }, decisions, {
+        return buildAssets({ fileKey, roots, nodeById, components: options.components }, decisions, {
             ...DEFAULT_SETTINGS, scale: 2, refreshAssets: Boolean(options.refresh), localResourceFolders: [folder], ...settings,
         }, { bind(...args) { bindings.push(args); }, beforeWrite() {}, note(...args) { notes.push(args); } });
     };
@@ -168,6 +168,21 @@ for (const mode of ['nine', 'horizontal', 'vertical']) {
         }
     });
 }
+
+for (const mode of ['horizontal', 'nine']) test(`${mode} instance uses the main component name for local and generated slices`, async (t) => {
+    const f = setup(t, { mode, components: { '10:1': { name: 'Panel' } } });
+    Object.assign(f.node, { type: 'INSTANCE', componentId: '10:1', name: 'img_reward' });
+    const local = await f.run();
+    assert.deepEqual(f.lookups, [f.asset.url]);
+    assert.equal(local.assets.get(f.node.id), f.asset);
+    assert.equal(f.writes.length, 0);
+
+    await f.run({ localResourceFolders: [] });
+    assert.deepEqual(f.writes.map((write) => write.url), [f.outputAsset.url]);
+    assert.equal(f.writes[0].borders.left, 20);
+    assert.equal(f.writes[0].borders.top, mode === 'nine' ? 20 : 0);
+    assert.equal(f.node.name, 'img_reward');
+});
 
 test('local slice borders remain available when Figma has no valid geometry', async (t) => {
     const f = setup(t, { invalidGrid: true });
@@ -395,6 +410,28 @@ for (const refresh of [false, true]) test(`Tiled nodes share the designated loca
     assert.ok(f.bindings.every((binding) => binding[2] === 'local'));
     assert.deepEqual(readFileSync(f.localPath), f.localBytes);
     assert.deepEqual(readFileSync(`${f.localPath}.meta`), f.localMeta);
+});
+
+test('a component name applies to the rendered instance but not to a separately imported Tiled child', async (t) => {
+    const f = setup(t, { components: { '10:1': { name: 'Panel' } } });
+    const tile = { ...tiledNode('tile'), name: 'Pattern' };
+    const pattern = { uuid: 'pattern-frame', url: 'db://assets/shared/Pattern.png', sliced: false };
+    writeFileSync(join(f.folder, 'Pattern.png'), bitmap(8, 8));
+    f.localAssets.set(pattern.url, pattern);
+    const instance = parseNode({ id: 'wrapper', name: 'img_shop', type: 'INSTANCE', componentId: '10:1',
+        absoluteBoundingBox: tile.absoluteBoundingBox, children: [tile] });
+    const merged = await f.run({}, [instance]);
+    assert.equal(merged.assets.get(instance.id), f.asset);
+    assert.equal(merged.assets.has(tile.id), false);
+
+    const separate = await f.run({}, [instance], new Map([
+        [instance.id, { action: 'generate', kind: 'node', explicit: true }],
+        [tile.id, { action: 'render', kind: 'sprite', explicit: true }],
+    ]));
+    assert.equal(separate.assets.get(tile.id).uuid, pattern.uuid);
+    assert.equal(separate.assets.get(tile.id).tiled, true);
+    assert.deepEqual(f.lookups, [f.asset.url, pattern.url]);
+    assert.equal(f.writes.length, 0);
 });
 
 test('an unready designated local Tiled SpriteFrame fails without downloads or generated variants', async (t) => {

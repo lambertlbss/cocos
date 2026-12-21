@@ -52,6 +52,7 @@ test('normalizes legacy merge and svg actions to the single PNG render action', 
     assert.equal(blocksDescendants('ignore'), true);
     assert.equal(blocksDescendants('generate'), false);
     assert.equal(kindForImportAction('scrollView', 'render'), 'sprite');
+    assert.equal(kindForImportAction('scrollView', 'generate'), 'node');
     assert.equal(kindForImportAction('layout', 'render'), 'sprite');
     assert.equal(kindForImportAction('button', 'render'), 'button');
 });

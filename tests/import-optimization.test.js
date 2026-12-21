@@ -9,7 +9,7 @@ const { PNG } = require('pngjs');
 const { buildAssets, decisionMap, makeSpec, withCommonListReplacements, preflightPrefabReferences } = require('../dist/main');
 const { COMMON_LIST_PREFABS } = require('../dist/common-list');
 const { compileImportPlan } = require('../dist/figma/import-planner');
-const { parseNode } = require('../dist/figma/parser');
+const { parseDocument, parseNode } = require('../dist/figma/parser');
 const { FigmaClient, CancelledError } = require('../dist/figma/client');
 const { AssetWriter } = require('../dist/importer/assets');
 const { TokenVault } = require('../dist/security/token-vault');
@@ -101,14 +101,15 @@ function fixture(t) {
         assert.ok(contents, `fixture has bytes for ${url}`);
         return contents;
     });
-    const run = (nodes, decisions = renderDecisions(nodes), settings = {}) => buildAssets(session(nodes), decisions, {
+    const runDocument = (doc, decisions = renderDecisions(doc.roots), settings = {}) => buildAssets(doc, decisions, {
         ...DEFAULT_SETTINGS, scale: 1, localResourceFolders: [localFolder], ...settings,
     }, {
         bind(node, asset, source) { bindings.push({ id: node.id, asset, source }); },
         async beforeWrite() { assert.fail('mock resolver does not mutate the asset database'); },
         note(action, name, reason, url) { notes.push({ action, name, reason, url }); },
     });
-    return { run, localFolder, outputFolder, exportBytes, fillBytes, localAssets, exports, downloads, writes,
+    const run = (nodes, decisions, settings) => runDocument(session(nodes), decisions, settings);
+    return { run, runDocument, localFolder, outputFolder, exportBytes, fillBytes, localAssets, exports, downloads, writes,
         lookups, existing, bindings, notes, writeAsset, fillRequests: () => fillRequests };
 }
 
@@ -472,6 +473,126 @@ function registerLocal(f, name, asset, contents = bitmap(255, 255, 255)) {
     f.localAssets.set(url, { url, ...asset });
     return f.localAssets.get(url);
 }
+
+test('icon instances share an IMAGE named after their main component and retain separate scene names', async (t) => {
+    const f = fixture(t);
+    const box = { x: 0, y: 0, width: 20, height: 10 };
+    const icon = (id, name) => ({ id, name, type: 'INSTANCE', componentId: '10:1', absoluteBoundingBox: box,
+        children: [{ id: `${id}:leaf`, name: 'main3_btn_enter_shangdian', type: 'RECTANGLE', absoluteBoundingBox: box,
+            fills: [{ type: 'IMAGE', imageRef: 'shop-pixels' }] }] });
+    const doc = parseDocument({ nodes: { '1:1': {
+        components: { '10:1': { name: 'SharedShop', remote: true } },
+        document: { id: '1:1', type: 'FRAME', name: 'Shop', absoluteBoundingBox: box, children: [
+            icon('1:2', 'icon_crossarena_shop'), icon('1:3', 'icon_toolbar_shop'),
+        ] },
+    } } }, 'url', 'file', '1:1');
+    const decisions = automaticDecisions(doc.roots);
+    decisions.get('1:3').name = 'ToolbarShop';
+    f.fillBytes.set('shop-pixels', bitmap(60));
+    registerLocal(f, 'icon_crossarena_shop', { uuid: 'old-instance-name' });
+    registerLocal(f, 'main3_btn_enter_shangdian', { uuid: 'leaf-name' });
+
+    const { assets } = await f.runDocument(doc, decisions);
+    assert.deepEqual(f.downloads, ['test-fill:shop-pixels']);
+    assert.deepEqual(f.writes.map(({ url }) => url), [`db://assets/${DEFAULT_SETTINGS.assetFolder}/SharedShop.png`]);
+    assert.equal(assets.get('1:2'), assets.get('1:3'));
+    const plan = compileImportPlan(doc.roots, decisions);
+    const scene = makeSpec(doc.roots[0], undefined, decisions, plan, doc.nodeById, assets, new Map(), true);
+    assert.deepEqual(scene.children.map((node) => node.name), ['icon_crossarena_shop', 'ToolbarShop']);
+    for (const child of scene.children) {
+        assert.equal(child.planReason, 'prefix-merge');
+        assert.equal(child.sprite.url, f.writes[0].url);
+        assert.deepEqual(child.children, []);
+    }
+    assert.equal(doc.nodeById.get('1:3').name, 'icon_toolbar_shop');
+});
+
+test('a variant IMAGE reuses the clean local name and keeps the instance name in Cocos', async (t) => {
+    const f = fixture(t);
+    const name = 'main3_btn_enter_shangdian';
+    const box = { x: 0, y: 0, width: 20, height: 10 };
+    const doc = parseDocument({
+        components: { shop: { name: `Property 1=${name}`, componentSetId: 'icons', remote: true } },
+        document: { children: [{ id: 'frame', type: 'FRAME', name: 'Shop', absoluteBoundingBox: box, children: [
+            { id: 'icon', type: 'INSTANCE', componentId: 'shop', name: 'icon_crossarena_shop', absoluteBoundingBox: box,
+                children: [{ id: 'leaf', name, type: 'RECTANGLE', absoluteBoundingBox: box,
+                    fills: [{ type: 'IMAGE', imageRef: 'shop-pixels' }] }] },
+        ] }] },
+    }, 'url', 'file');
+    registerLocal(f, `Property 1=${name}`, { uuid: 'old-prefixed-name' });
+    const clean = registerLocal(f, name, { uuid: 'original-shop' });
+    const decisions = automaticDecisions(doc.roots);
+    const { assets } = await f.runDocument(doc, decisions);
+    assert.deepEqual(f.existing, [clean.url]);
+    assert.deepEqual(f.downloads, []);
+    assert.deepEqual(f.writes, []);
+    const scene = makeSpec(doc.roots[0], undefined, decisions, compileImportPlan(doc.roots, decisions),
+        doc.nodeById, assets, new Map(), true);
+    assert.equal(scene.children[0].name, 'icon_crossarena_shop');
+    assert.equal(scene.children[0].sprite.uuid, clean.uuid);
+});
+
+test('whole-layer variant values share a clean output and preserve literal equals signs in ordinary names', async (t) => {
+    const f = fixture(t);
+    const instance = (id, componentId, name) => ({ id, type: 'INSTANCE', componentId, name,
+        absoluteBoundingBox: { x: 0, y: 0, width: 20, height: 10 } });
+    const doc = parseDocument({
+        components: { chest: { name: 'Property 1=img_boss_baoxiang2' }, original: { name: 'img_boss_baoxiang2' },
+            empty: { name: 'Property 1=   ' }, plain: { name: 'score=100' } },
+        document: { children: [
+            instance('a', 'chest', 'BossChest'), instance('b', 'chest', 'ChestPreview'),
+            instance('c', 'original', 'AnotherChest'), instance('d', 'empty', 'Fallback'), instance('e', 'plain', 'Score'),
+        ] },
+    }, 'url', 'file');
+    for (const node of doc.roots) f.exportBytes.set(node.id, bitmap(70));
+    const { assets } = await f.runDocument(doc);
+    assert.deepEqual(f.writes.map(({ url }) => url.split('/').pop()).sort(),
+        ['Fallback.png', 'img_boss_baoxiang2.png', 'score=100.png']);
+    assert.equal(assets.get('a'), assets.get('b'));
+    assert.equal(assets.get('a'), assets.get('c'));
+    assert.equal(f.downloads.length, 3);
+});
+
+test('whole-layer PNGs group by main component name and fall back to the exact instance name', async (t) => {
+    const f = fixture(t);
+    const instance = (id, componentId, name) => ({ id, type: 'INSTANCE', componentId, name,
+        absoluteBoundingBox: { x: 0, y: 0, width: 20, height: 10 } });
+    const doc = parseDocument({
+        components: { gold: { name: 'Gold' }, gem: { name: 'Gem' }, empty: { name: '   ' } },
+        document: { children: [
+            instance('a', 'gold', 'Reward'), instance('b', 'gem', 'Reward'), instance('c', 'gold', 'Balance'),
+            instance('d', 'missing', 'Fallback'), instance('e', 'empty', 'NoName'),
+        ] },
+    }, 'url', 'file');
+    for (const node of doc.roots) f.exportBytes.set(node.id, bitmap(70));
+    const { assets } = await f.runDocument(doc);
+    assert.equal(f.writes.length, 4);
+    assert.equal(assets.get('a'), assets.get('c'));
+    assert.deepEqual(doc.roots.map((node) => assets.get(node.id).url.split('/').pop()),
+        ['Gold.png', 'Gem.png', 'Gold.png', 'Fallback.png', 'NoName.png']);
+    assert.deepEqual(f.exports.flatMap((entry) => entry.ids).sort(), ['a', 'b', 'd', 'e']);
+});
+
+test('local and previously exported SpriteFrames match main component names before downloading', async (t) => {
+    const f = fixture(t);
+    const doc = parseDocument({
+        components: { '2:1': { name: 'Icon/LocalShop' }, '2:2': { name: 'SavedShop' } },
+        document: { children: [
+            { id: '1:1', type: 'INSTANCE', componentId: '2:1', name: 'ShopA' },
+            { id: '1:2', type: 'INSTANCE', componentId: '2:2', name: 'ShopB' },
+        ] },
+    }, 'url', 'file');
+    registerLocal(f, 'LocalShop', { uuid: 'unrelated-basename' });
+    const local = registerLocal(f, 'Icon_LocalShop', { uuid: 'local-shop' });
+    const saved = { uuid: 'saved-shop', url: `db://assets/${DEFAULT_SETTINGS.assetFolder}/SavedShop.png` };
+    writeFileSync(join(f.outputFolder, 'SavedShop.png'), bitmap(50));
+    f.localAssets.set(saved.url, saved);
+    const { assets } = await f.runDocument(doc);
+    assert.equal(assets.get('1:1'), local);
+    assert.equal(assets.get('1:2'), saved);
+    assert.deepEqual(f.downloads, []);
+    assert.deepEqual(f.writes, []);
+});
 
 test('preexisting same-name resource takes priority over different IMAGE leaf FILL/FIT configurations', async (t) => {
     const f = fixture(t);

@@ -2,12 +2,32 @@
 
 > 文档类型：插件架构、实现约束、故障记录与维护手册  
 > 适用版本：Cocos Creator 3.8.7  
-> 当前插件版本：`1.0.79`
+> 当前插件版本：`1.0.84`
 > 当前文档状态：持续维护  
-> 最近审计：2026-12-14
+> 最近审计：2026-12-21
 > 维护原则：后续每次代码修改前先检查本文档，修改后必须更新“变更记录”“已知问题”和相关实现章节。
 
 ## 1. 文档目的
+
+### 2026-12-21 · `1.0.84` 按有效文字对齐设置锚点
+
+- 自动宽度 Label 固定垂直居中，换行 Label 与 RichText 保留 Figma 垂直对齐。文字节点按有效对齐设置锚点，从原框中心计算位置补偿。自动折叠成文字的 `txt_` 容器沿用被吸收文字的样式。
+
+### 2026-12-17 · `1.0.83` 普通容器停止生成遮罩、绘图和滚动组件
+
+- 取消容器的 `cc.Mask`、`cc.Graphics`、`cc.ScrollView` 和 `view/content` 自动生成。需要列表时手动选公共 List 预制体，保留引用实例内部组件。仅椭圆平铺图片在 `__FigmaTiledMask` 上配置 `Mask` 和 `Graphics`。
+
+### 2026-12-17 · `1.0.82` 修正变体属性进入图片名
+
+- 识别母组件名里的变体属性，使用属性值匹配和保存图片。保留画框里的实例名、插件手动命名和原有 Prefab 规则。
+
+### 2026-12-17 · `1.0.81` 分开处理实例图片名和节点名
+
+- 实例作为图片导入时，资源名取母组件名，缺失或为空时取画框中的实例名。场景节点名继续取画框中的实例名或插件内手动设置的名称。
+
+### 2026-12-17 · `1.0.80` 文本统一使用 1.5 倍行高
+
+- `Label` 和 `RichText` 使用导入后字号的 1.5 倍作为行高。解析器忽略 Figma 行高设置，场景脚本在创建或更新文字样式时统一计算。
 
 ### 2026-12-14 · `1.0.79` 手动导入空节点
 
@@ -178,11 +198,11 @@
 
 - 导入框体精度：所有插件主动写入的 `UITransform` 宽、高在倍率及布局计算后统一四舍五入保留两位小数，覆盖普通/根节点、Sprite、三/九宫、平铺/超边界辅助节点、ScrollView 的 view/content 和布局拉伸尺寸。仅在尺寸写入端取整，不提前舍入 Figma 原始数据，也不主动舍入节点坐标/旋转/缩放。NONE/RESIZE_HEIGHT 文本及其他运行时组件后续自动计算的尺寸不锁定，可能再次产生多位小数。
 
-- 水平对齐始终读取 Figma 的 `textAlignHorizontal`（LEFT/CENTER/RIGHT，缺失及不支持的 JUSTIFIED 暂退回 LEFT）。普通 Label 的 Cocos `Overflow.NONE` 模式竖直统一 CENTER；自动换行 `RESIZE_HEIGHT` 模式竖直按 Figma `textAlignVertical`（TOP/CENTER/BOTTOM，缺失为 TOP）。按溢出模式判断，不按字符串是否有换行判断，空文本同样适用。RichText 没有 Label 的 Overflow 枚举，保留既有自动排版和 Figma 竖直对齐。自动尺寸仍由引擎计算，本规则不裁剪、不修改框高或移动节点。
+- 水平对齐始终读取 Figma 的 `textAlignHorizontal`（LEFT/CENTER/RIGHT，缺失及不支持的 JUSTIFIED 暂退回 LEFT）。普通 Label 的 Cocos `Overflow.NONE` 模式竖直统一 CENTER；自动换行 `RESIZE_HEIGHT` 模式竖直按 Figma `textAlignVertical`（TOP/CENTER/BOTTOM，缺失为 TOP）。按溢出模式判断，不按字符串是否有换行判断，空文本同样适用。RichText 没有 Label 的 Overflow 枚举，保留既有自动排版和 Figma 竖直对齐。`1.0.84` 起节点按最终对齐设置锚点并补偿坐标，最终文字尺寸仍由引擎计算。
 
 - 三/九宫 Sprite 使用 `SLICED`：重写已有带切片边界的资源时，即使未传入新边界也保留 `sliced` 标记；Scene 加载 SpriteFrame 后用实际 inset 边界兜底识别。`TILED` 优先，明确 `sliceFallback` 的失败资源仍按 SIMPLE 导入并提示，不能伪装切片成功。
 - 自动按钮遵循祖先互斥：任意祖先已有 `cc.Button` 时，后代不再自动添加 Button；增量导入通过原有组件清理/所有权保护流程移除旧的受管嵌套 Button。祖先取消按钮后，后代可恢复自动按钮。兄弟按钮不互相抑制。
-- Label、RichText 行高直接取 Figma API 的 `style.lineHeightPx`，四舍五入保留一位小数；不乘导入倍率、不向上取整、不根据框高/基线/描边反算。不额外修正有效行高；API 缺失字段时保留解析器原有 `fontSize × 1.2` 备用逻辑。字号仍保留两位小数、不乘倍率。描边不再用于手动扩框。
+- 自 `1.0.80` 起，Label 和 RichText 的行高按最终字号 × 1.5 计算，覆盖早期按 Figma 像素行高导入的规则。字号最多保留两位小数，字号和行高均不乘导入倍率。
 - 已知限制：真实切片边界写入失败仍会降级；上述修改已补自动化回归，实际九宫拉伸、按钮点击传播和字体视觉需在 Creator 3.8.7 验收。
 
 本文档是本插件的长期知识库，不是普通使用说明。它记录：
@@ -311,16 +331,16 @@ flowchart TD
 
 - 在 Cocos scene process 中操作 `cc.Node` 和组件；
 - 根据 `SceneNodeSpec` 创建或更新节点；
-- 配置 UITransform、Sprite、Label、Layout、Mask、ScrollView 等；
+- 配置 UITransform、Sprite、Label、Layout、Button 等。只有椭圆平铺图片的辅助节点需要 Mask 和 Graphics。
 - 校验 Prefab 编辑模式、目标 UUID 和根 fileId，按所有权清理旧受管节点；
 - 不负责 Figma 网络请求和 Token 管理。
 
 ### 3.2 锚点与坐标转换
 
-- 建树阶段普通节点直接使用 Cocos 默认中心锚点 `(0.5, 0.5)`，不再先创建左上锚点节点再进行二次转换。
+- 普通非文字节点使用 Cocos 中心锚点 `(0.5, 0.5)`。公共 List 实例保留模板根锚点，引用的 Prefab 内部不参与文字锚点计算。
 - `framePosition` 根据父节点实际锚点、父 UITransform 尺寸、节点尺寸和 Figma Frame 边界直接计算本地中心位置，避免导入后再次遍历和修改节点。
-- Graphics 图形直接以节点中心绘制；Sprite、Label、Mask 和 Layout 使用同一套中心锚点坐标。
-- ScrollView 的 `view/content` 辅助节点同样使用中心锚点；view 与滚动根节点中心重合，content 在创建业务子节点前先确定最终尺寸，并通过 `((contentWidth - viewWidth) / 2, (viewHeight - contentHeight) / 2)` 保持两者左上边界重合。
+- `textPlacement` 为组件对齐和 `UITransform` 提供同一份结果。水平左、中、右映射为 X = 0、0.5、1。垂直上、中、下映射为 Y = 1、0.5、0。自动宽度 Label 的 Y 固定为 0.5。
+- 有滚动方向的画框按普通容器换算子节点坐标。增量导入清理旧滚动辅助层时，先保持世界坐标迁出手工子节点，再按 Figma 数据更新已映射子节点。
 - Frame Prefab 根节点使用中心锚点和本地位置 `(0, 0)`；实例放入中心锚点的 640×1136 Canvas 时即位于参考边界中心。
 
 ## 4. 目录与模块地图
@@ -372,6 +392,8 @@ FIGMA_IMPORTER_KNOWLEDGE_BASE.md   本知识库（本文档）
 
 ### 5.1 Figma 数据流
 
+`parseDocument()` 保存完整文件及选中节点响应中 `components` 的 `name`、`componentSetId`、`key`、`remote` 和 `description`。本地组件元数据缺少名称时，可从同一文档中相同 ID 的 `COMPONENT` 定义补全。Section 按 Frame 拆分时复制组件元数据，图片命名不增加组件库请求。
+
 `parser.ts` 将 Figma API 返回值规范化为 `FigmaNode`，避免后续模块直接依赖不稳定的原始 JSON。关键字段包括：
 
 - `id`、`name`、`type`、`visible`；
@@ -397,7 +419,7 @@ FIGMA_IMPORTER_KNOWLEDGE_BASE.md   本知识库（本文档）
 
 `merge` 和 `svg` 不再是当前 `ImportAction`，仅由 `normalizeImportAction()` 作为旧面板热加载兼容值接收，并统一转换为 `render`。面板只展示一个“PNG 整层”，避免两个动作产生相同结果却让用户误以为存在差异。
 
-`NodeKind`：`node`、`sprite`、`label`、`richText`、`button`、`scrollView`、`layout`、`auto` 等。
+`NodeKind` 包括 `node`、`sprite`、`label`、`richText`、`button`、`layout`、`commonList` 和 `auto`。
 
 `import-planner.ts` 是节点最终策略的统一规划层。它使用 `NodeSemanticRole` 将节点归类为 `root`、`panel`、`list`、`layout`、`button`、`image`、`text`、`view`、`content` 或 `unknown`，并为每个节点生成 `NodeImportPlan`：
 
@@ -441,7 +463,7 @@ FIGMA_IMPORTER_KNOWLEDGE_BASE.md   本知识库（本文档）
 - Figma 隐藏节点与可见节点使用相同的文字、矢量、容器、Export、三/九宫、本地资源和 PNG 决策；节点及其可生成子树照常进入 SceneSpec，Cocos 仅把该节点自身设置为 `active=false`（Inactive）；
 - 隐藏父节点默认保留完整子树，子节点各自保留 Figma 可见性。可见父节点不会自动折叠或通过同名母资源提升吞掉隐藏后代，避免丢失可独立启用的 Inactive 状态边界；显式 `ignore` 和显式 PNG 整层仍按用户选择阻断后代；
 - 非 `TEXT` 节点只要原始 `exportSettings` 是非空数组，就视为设计者显式指定的资源边界，智能模式默认 `render` 为 PNG 整层并抑制其设计子树；隐藏状态不取消该 Export 规则；
-- 手动 Export 规则同样作用于导入根节点和明确滚动方向的 ScrollView，不受结构化命名自动规则的根节点/ScrollView 保护限制；缺失、空数组或非数组 Export 设置不触发；
+- 手动 Export 规则同样作用于导入根节点和设置了滚动方向的容器。缺失、空数组或非数组 Export 设置不触发。
 - Figma 矢量类型 `VECTOR`、`BOOLEAN_OPERATION`、`STAR`、`LINE`、`REGULAR_POLYGON`、`RECTANGLE`、`ELLIPSE` 始终为 `render`；
 - 矢量节点最终为 PNG Sprite，不使用 `cc.Graphics` 近似任意路径；
 - 含子节点的 Frame/Group/Component/Instance 默认保留容器层级；
@@ -456,7 +478,7 @@ FIGMA_IMPORTER_KNOWLEDGE_BASE.md   本知识库（本文档）
 - 用户可对可编辑节点手动选择 `RichText`。动作、节点类型和九宫选项只保存显式变化，并按 Figma `fileKey + nodeId` 持久化；三/九宫候选智能默认开启，用户手动关闭后会保存为显式覆盖；再次读取同一文件时自动恢复，不影响其他 Figma 文件；
 - 图片填充、复杂效果、不支持的渐变/描边等情况走 PNG；
 - 可安全表达的 Auto Layout 才映射为 Cocos Layout；
-- 智能模式只在 Figma `overflowDirection` 为已知横向、纵向或双向滚动枚举时映射 ScrollView；`NONE`、未知值、节点名称或 `clipsContent` 不会改变组件类型，普通裁剪容器映射 Mask；
+- `overflowDirection` 保留用于智能合并保护。它不会触发 `ScrollView` 或自动选择公共 List。`clipsContent` 不再决定 Cocos 容器遮罩，普通容器也不再通过 `Graphics` 绘制纯色填充或描边。
 - 三宫/九宫候选按子节点名和几何覆盖关系识别；一旦 `patchCandidate=true`，智能模式与主进程默认将 `nineSlice` 设为 `true`，写入 SpriteFrame border 并把 Sprite 设置为 `SLICED`。用户仍可手动关闭；如果导入时无法计算连续边界，或 Cocos 无法保存/回读 border，当前节点降级为 PNG 整层和 `Sprite.Type.SIMPLE`，整次 Prefab 导入继续进行，并在完成进度与面板提示中报告降级数量。只有 PNG 下载失败或 SpriteFrame 本体未生成时才阻断。
 
 面板“智能”预设会对矢量节点强制使用 `render`。面板文案中：
@@ -468,9 +490,13 @@ FIGMA_IMPORTER_KNOWLEDGE_BASE.md   本知识库（本文档）
 
 ### 6.3 资源准备
 
+`source/importer/assets.ts` 的 `imageResourceName` 在图片查找、分组和写入前处理组件变体。组件元数据带 `componentSetId` 时识别自定义属性，缺少该字段时仍识别 `Property 1=`、`属性 1=` 等编号前缀。单属性用值，多属性按原顺序用下划线连接各值。值为空时实例回退到画框名。保留普通名称里的等号，不改变原始元数据和场景节点名。
+
 遇到 `empty` 后跳过自身和后代资源，不解析 Prefab 引用、不下载图片、不复用同名图片，也不创建文字或蒙版。生成的 `SceneNodeSpec` 只带名称、原始身份、几何与显隐，`kind=node`、`flattenBoundary=true`，没有折叠别名和子节点。旧关联实例从宿主移除，源 Prefab 不变。
 
-`buildAssets()` 按节点策略收集 PNG 请求、渐变请求和本地资源命中：
+`buildAssets()` 中的 `imageName` 仅对 `INSTANCE` 用精确的 `componentId` 读取母组件名，缺失或空白则回退到当前节点名。母组件名中的斜杠按文件名规则处理。整层图片、IMAGE、切片及渐变的本地匹配、输出查找、同名复用和写入采用同一名称。导出像素仍使用当前实例或其 IMAGE 填充。保留实例原名用于前缀判断、节点映射与导入报告，独立子层自行取名。Prefab 描述及参数解析规则不变。
+
+`buildAssets()` 按节点策略收集 PNG 请求、渐变请求和本地资源命中。
 
 1. 先查最多 3 个本地同名资源目录，顺序为 1 → 2 → 3；
 2. 同名命中后复用第一个确定结果，不重复导入；
@@ -485,12 +511,12 @@ Figma Export 中的 format（JPG/PNG/SVG/PDF）、suffix 和 constraint（SCALE/
 
 三/九宫几何识别不再用固定距离阈值合并相邻段起点。三宫直接验证三段是否沿同一轴首尾连续且覆盖父节点；九宫先按每列/每行应各含 3 个单元的拓扑分组，再验证 3×3 每个格子唯一、同行同高、同列同宽及全部接缝连续。`2 px` 容差只用于吸收 Figma 浮点坐标误差和轻微接缝误差，不用于判定相邻切片是否属于同一行/列，因此中心伸缩带为 `1 px` 或 `2 px` 都不会被误合并。Rectangle 命名只决定 PNG 整层资源边界；只有几何分析成功才设置 `patchCandidate=true` 并自动启用 Cocos `SLICED`。旧配置或手动状态仍可能让无效节点带着 `nineSlice=true` 进入执行端，此时统一降级为整体 PNG，不再抛错终止导入。
 
-### 6.3.1 旋转、尺寸与中心锚点坐标
+### 6.3.1 旋转、尺寸与锚点坐标
 
 - REST 节点的 `absoluteBoundingBox` 是旋转后的页面轴对齐包围盒，不能同时作为节点本地尺寸再叠加旋转；本地尺寸优先使用 `size`，仅在旧数据缺失时回退到 `absoluteBoundingBox`。
 - 子节点角度优先从 `relativeTransform` 的线性矩阵通过 `atan2(-m10, m00)` 提取，并统一转换为 Cocos 使用的度数；原始 `rotation` 只作为矩阵缺失时的回退值，不能把 `PI` 直接传给 `setRotationFromEuler()`。
-- 中心锚点位置由父级局部矩阵变换节点本地中心计算：先对 `(width / 2, height / 2)` 应用 `relativeTransform`，再按父节点中心锚点和 Cocos Y 轴方向换算；不再用旋转后的页面包围盒左上角反推位置。
-- 普通 Label 使用内置描边时，最终 Content Size 宽度在 Figma 原宽基础上左右各增加一个实际 Cocos `outlineWidth`；高度以 `max(Figma 原高, Cocos fontSize)` 为基础，再在上下各增加一个实际 `outlineWidth`。因此最终公式为 `width = FigmaWidth + 2 × outlineWidth`、`height = max(FigmaHeight, fontSize) + 2 × outlineWidth`，两轴补偿均保持中心锚点和节点位置不变；RichText 不参与此规则。
+- 先用 `relativeTransform` 将未旋转框的中心换算到父级局部坐标，结合父锚点和 Cocos 的 Y 轴方向求出原中心。缺少矩阵时由 `framePosition` 换算。
+- `positionFromCenter` 使用未旋转设计框按导入倍率换算、写入 `UITransform` 时保留两位小数的宽高 `W`、`H`。将偏移 `((ax - 0.5) × W × scaleX, (ay - 0.5) × H × scaleY)` 按节点局部旋转角旋转，再加到原中心。`scaleX/Y` 是节点自身的缩放。每次重新计算，保留原 Z 坐标。字体加载和文字重排不再触发二次补偿。
 - 最外层 Frame 仍固定放在 Prefab 根中心，普通子节点由各自父级局部矩阵逐层组合，因此嵌套旋转不会被当成页面绝对坐标重复计算。
 - Cocos Node 没有直接对应 Figma 仿射斜切的通用 UI 属性；普通旋转、缩放前的本地尺寸和父级局部位置可精确还原，含斜切或非标准镜像的节点必须转 PNG 或增加专门矩阵渲染方案，不能宣称无损生成普通 Node。
 
@@ -506,11 +532,11 @@ Figma Export 中的 format（JPG/PNG/SVG/PDF）、suffix 和 constraint（SCALE/
 - `flattenBoundary=true` 只用于 PNG 整层以及完全吸收后代的单图片/单文字折叠；背景提升使用 `flattenBoundary=false`，只吸收背景来源并继续生成语义兄弟；
 - 增量导入在分层与折叠状态之间反复切换时，会依据显式边界和别名迁移/清理旧映射，避免残留、重复节点或误删边界外映射；未被插件映射的手工节点继续保留；
 - 增量导入从分层节点切换为 PNG 整层时，会删除旧 `nodeMaps` 中已不再生成的 Figma 子节点；未被插件映射的用户手工子节点会保留并按世界坐标迁移到仍存在的父节点；
-- 旧 ScrollView 变为 PNG 整层前，`view/content` 和旧版 `__FigmaContent` 中的子节点会先迁出辅助层；随后只删除旧 Figma 映射节点，避免辅助层销毁时连带删除用户手工节点；
+- 旧滚动层迁移按同步记录中的组件和辅助节点 fileId 验权，保留业务子节点。若 `view` 已改名，可通过 `ScrollView.content.parent` 识别原视口。仅更新变换时保留原组件和辅助层归属。
 - `view` 直属手工节点以及 `__FigmaBackground` 内手工后代也会在辅助节点销毁前使用 `setParent(..., true)` 迁出，保证延迟销毁阶段不丢节点且世界坐标不变；
 - 本轮未重建但仍保留在导入根下的旧映射会合并回新 `nodeMap`，后续恢复该 Figma 节点时复用原 UUID，不会创建重名副本；
 - 单根与多根导入之间切换时，会区分“直接 Figma 根”和“合成包装根”，不会把旧根挂到自身；切回单根时清理旧包装与映射兄弟，同时迁出其中未映射的用户节点；
-- Scene Script 会独立归一旧 `merge/svg` 动作并收口最终 kind，即使 Cocos 热重载期间主进程与 Scene Script 版本短暂不一致，也不会重新生成空 Layout/ScrollView；
+- Scene Script 会独立归一旧 `merge/svg` 动作，将旧 `scrollView` 类型按普通节点处理。旧面板覆盖按「自动」解析。
 - Cocos 节点名使用 Figma 名称，经过文件系统/节点名安全清理。
 - 每个生成节点都从 Figma `visible` 同步 `Node.active`；隐藏节点导入为 Inactive，重新导入后会继续跟随 Figma 显隐状态，而不是被当作缺失节点删除。
 - 生成或设置的 Button 指向当前节点，采用 `Button.Transition.SCALE`、`zoomScale=1.15` 和 `duration=0.1`。祖先已有 Button 时不自动创建后代 Button；Prefab 参数引用作为不透明边界，其内部业务 Button 不进入此配置流程。
@@ -524,7 +550,7 @@ Frame 链接的 Prefab 流程是当前最重要的特殊路径：
 3. 调用 `asset-db:open-asset` 后轮询 Scene Script，只有 `queryMode() === 'prefab'`、当前资源 UUID 和根节点 fileId 全部匹配才允许开始；
 4. 切换前若当前场景/Prefab 已脏，或打开后目标 Prefab 已脏，均阻断并提示用户先处理，避免 Cocos 弹出保存询问。握手前不会调用 `importDocument`，所以导入前选中的场景或 Prefab 不会被写入、删除或作为中转；
 5. 主进程从独立记录解析 Figma 节点哈希到 `PrefabInfo.fileId` 的映射，Scene Script 再定位本次会话的 runtime UUID。节点改名、移动或换父级时复用原 Node，保留 fileId、外部引用和手工脚本。
-6. Figma 管理的兄弟节点按设计顺序排列；手工兄弟保持彼此相对顺序。删除 Figma 节点时只清理上一代精确声明的受管 fileId，手工后代迁移到存活父节点；清理后重新计算 Layout/ScrollView，避免已删除节点继续影响布局；待删除节点含手工组件时 fail-closed；
+6. Figma 管理的兄弟节点按设计顺序排列；手工兄弟保持彼此相对顺序。删除 Figma 节点时只清理上一代精确声明的受管 fileId，手工后代迁移到存活父节点；清理后重新计算 Layout，避免已删除节点继续影响布局；待删除节点含手工组件时 fail-closed；
 7. `figma-data/prefabs/<UUID>.json` 保存来源和节点的 SHA-256、fileId、节点/组件/辅助节点所有权及嵌套实例关联。记录不包含 Token、明文 fileKey 或 nodeId。
 8. 保存前再次验证仍在同一 Prefab，使用 `scene:save-scene` 保存并等待 dirty 清零。审计磁盘 fileId、原生资源身份和旧记录后，原子替换独立文件并回读校验。初次创建或保存后记录写入中断时，使用 Project Profile 中的 pending 记录核对来源、UUID、根节点和磁盘 fileId，匹配后再恢复。写入独立记录无需重新导入 Prefab。
 9. 成功后清空节点选择并选中已打开的目标 Prefab。旧 `scene:create-prefab`、当前场景临时根、残影清理和 linked Frame runtime `nodeMaps` 路径已移除。
@@ -538,13 +564,13 @@ Frame 链接的 Prefab 流程是当前最重要的特殊路径：
 | Figma 语义 | Cocos 结果 | 备注 |
 |---|---|---|
 | Frame/Group/Component/Instance 容器 | `Node` + `UITransform` | 保留子节点层级 |
-| 文本 | `Label`；可手动选 `RichText` | 默认保留可编辑 Label；运行时富文本占位由节点覆盖显式指定 |
+| 文本 | 默认使用 `Label`，可手动选 `RichText` | 按有效对齐设置锚点并补偿坐标，行高为导入字号 × 1.5 |
 | PNG/矢量/复杂视觉 | `Sprite` + `SpriteFrame` | 矢量不走 Graphics |
-| 简单可表达图形（历史兼容路径） | `Graphics` | 新矢量形状已强制 PNG；仅保留非矢量可编辑降级路径 |
+| 普通容器纯色填充和描边 | 无额外绘图组件 | 不挂载 `Graphics`，文字描边和图片渲染规则不变 |
 | Button 命名/语义 | `Button` | 根据 `kind` 推断 |
 | Auto Layout | `Layout` | 不安全的 Wrap/Grid 保留绝对几何 |
-| Clip/Mask | `Mask` | 不给终端 Sprite 误加 Mask |
-| Scroll | `ScrollView → view(Mask) → content(Layout)` | 标准 Cocos 结构 |
+| `clipsContent` | 不生成容器 `Mask` | 椭圆平铺图片的 `__FigmaTiledMask` 单独保留 `Mask` 和 `Graphics` |
+| 滚动方向 | 普通容器，适用时保留 `Layout` | 不创建 `ScrollView` 和 `view/content` |
 | 手动选择公共 List | 项目已有 Prefab 的关联实例原位替换 | 使用原节点名和宽高，跳过原图层和资源 |
 | Constraints | 不自动添加组件 | 保留绝对几何，Widget 由用户手动配置 |
 | 透明度 | `UIOpacity` | 与 Figma opacity 对应 |
@@ -554,7 +580,7 @@ Frame 链接的 Prefab 流程是当前最重要的特殊路径：
 
 ### 8.1 资源输出目录
 
-`assetFolder` 是项目 `assets` 下的相对目录，默认 `figma-importer/texture`。输出资源直接写入所选目录。文件名由 Figma 节点名清理得到。
+`assetFolder` 是项目 `assets` 下的相对目录，默认 `figma-importer/texture`。输出资源直接写入所选目录。文件名由母组件名或 Figma 节点名按第 6.3 节规则清理得到。
 
 ### 8.2 Prefab 输出目录
 
@@ -565,9 +591,9 @@ Frame 链接的 Prefab 流程是当前最重要的特殊路径：
 `localResourceFolders` 最多 3 项，可为空。匹配规则：
 
 - 递归扫描 PNG/JPG/JPEG（保留 SVG 查询兼容）；
-- 文件名与 Figma 节点名规范化匹配；
+- 图片按第 6.3 节确定的资源名匹配。
 - 第一个命中目录优先；
-- 同目录内原节点名带图片后缀时优先该格式，否则按 PNG → JPG → JPEG；同格式根目录优先，其余按确定性排序取第一个；
+- 同目录内资源名带图片后缀时优先该格式，否则按 PNG → JPG → JPEG。同格式根目录优先，其余按确定性排序取第一个。
 - 本地目录负责检索，输出目录负责写入。`1.0.64` 起指定目录内同名项目 SpriteFrame 对三/九宫、Tiled 和普通资源都优先直引，保留原 UUID/像素/边距；强制刷新不覆盖本地命中。未命中、需要新生成的切片才按 Figma 原边界处理。两种目录可重叠，生成流程仅写选定输出路径。
 - 请求三/九宫但本地 SpriteFrame 没有边距时仍直引并提示暂按普通 Sprite；项目内同名图片未就绪时停止，不另建替代。项目外素材没有可直接引用的 Cocos UUID，仍作为输入导入项目。
 - 未命中本地目录且未启用刷新时，没有有效 Figma 定义的同名输出仍直接复用。有效切片重新使用完整源图生成，防止把已压缩输出图当完整画布。项目外素材没有 Cocos UUID，仍作为输入素材导入项目。
@@ -673,7 +699,7 @@ MCP 不直接调用 `methods[method]`，而是由 `FigmaImporterMcpApi` 显式�
 - 不再显示“导入到当前选中节点”选项；
 - 矢量节点在树中显示“PNG Sprite”，避免误解为父层整层合并；
 - 子树压平只显示“PNG 整层”，不再提供结果相同的“合并子树”选项；
-- 导入方式菜单不随下方节点类型筛选。PNG 整层只显示 `Sprite` / `Button`；切回“生成”恢复 Node、Layout 等类型及已有公共 List 选择。自动识别的 ScrollView 在下拉框中显示「自动」；
+- 导入方式菜单不随下方节点类型筛选。PNG 整层只显示 `Sprite` / `Button`；切回“生成”恢复 Node、Layout 等类型及已有公共 List 选择。旧版 ScrollView 配置按「自动」处理。
 - 可编辑的生成节点提供 `Label` / `RichText` 等适用类型；RichText 需要用户明确选择，不通过节点视觉外观猜测；
 - `ignore` 忽略整棵子树。`empty` 保留当前节点，显示按比例绘制的虚线画框和说明，隐藏类型及切片控件。两者都跳过子层，并优先于当前节点的默认三/九宫策略。
 - 节点行显示统一规划器给出的策略原因和折叠摘要；原有分析风险继续以独立警告行展示，原因与警告均进入悬浮提示；
@@ -682,6 +708,12 @@ MCP 不直接调用 `methods[method]`，而是由 `FigmaImporterMcpApi` 显式�
 批量列表、预览与激活的面板异步依赖：移除当前 Frame 时先将最新列表排入 `batchSyncTask`，再激活下一项；激活、重新读取、导入前统一等待列表同步与已有预览。若上次同步失败，待已有请求结束后重新提交当前最新列表一次，确认成功才继续。不得仅清除 `batchSyncError` 而未保存列表，也不得通过清除主进程操作锁实现恢复。
 
 ## 12. 已知问题与诊断手册
+
+`1.0.83` 升级后请完整重启 Creator，保留配套的 `figma-data`，重新读取设计并正常增量导入原 Prefab。「更新」仅同步几何和可见性，不清理旧组件。需要滚动的节点在「生成」下选择「公共 List 预制体」。旧 `view/content` 上若有手加脚本会阻止替换，请先确认脚本的迁移位置。无归属的场景组件受保护。
+
+`1.0.81` 可能生成带 `Property 1=` 的图片，导致本地无前缀的素材未被复用。升级后先保留旧图，完整重启 Creator，检查本地同名资源目录，重新读取并导入受影响的界面。核对 SpriteFrame 引用、图片尺寸及切片显示后再确认旧资源是否可清理。
+
+实例图片与预期不一致时，先检查母组件名和本地同名资源目录。只有取不到母组件名才回退到实例名，有母组件名但本地缺图时将按母组件名生成图片。相同资源名的普通图片仍共用一份，即使实例视觉有差异也不会自动分图。旧图不会自动改名或清理。需完整重启 Creator、重新读取设计后再导入。
 
 选择「空节点」后仍看到原内容时，先核对 Creator 的运行版本，再检查外层是否手动设置了整层图片或引用了 Prefab。空节点只移除导入器管理的内容，手工子节点会保留。若待删除的已映射子节点带有手工脚本，需先移走脚本再重试。旧图片资产不会自动删除。
 
@@ -846,22 +878,22 @@ Frame 链接会先切换到其来源绑定的目标 Prefab，再开始任何节�
 
 字体映射填项目内字体资源的下拉项，不填操作系统绝对路径。插件扫描 `ttf/otf/fnt/woff/woff2`，自动匹配失败时手动选择 `db://assets/...` 字体资源。
 
-### 12.7 导入节点锚点位于左上
+### 12.7 导入后文字锚点或 Position 改变
 
-旧版本在整个导入树中保留 `(0, 1)` 左上锚点，后续版本仍曾为 ScrollView 自动生成的 `view/content` 单独保留左上锚点。当前版本已统一为 `(0.5, 0.5)`：普通节点根据父节点尺寸直接换算中心位置；滚动节点先计算 content 最终尺寸，再补偿其中心位置以保持左上边界不变。若 Cocos 仍显示左上锚点，先确认扩展已重新构建并重启，且项目加载的是最新 `dist/scene.js`；最新代码中已没有主动写入 `(0, 1)` 的导入路径。
+`1.0.84` 起左上对齐的换行文字锚点为 `(0, 1)`。锚点变化时 Position 会随之改变，验收时比较原文字框的边界和对齐点。已有界面需完整重启 Creator，重新读取设计并按「生成」增量导入。「更新」保留已有文字锚点，切换为「空节点」时恢复中心锚点。
 
 ### 12.8 文字节点偏移或高度异常
 
 `Label.Overflow.NONE` 会按实际字体度量重算 UITransform，不能同时把同一 Label 的宽高锁死为 Figma 文本框。Cocos 3.8.7 的 TTF 排版器还会在 `NONE` 下强制设置 `wrapping = false`，因此 `enableWrapText` 不能恢复自动折行。
 
-当前导入标准（2026-09-10 更新，覆盖下文历史版本的固定框/描边补偿策略）：
+当前导入标准（2026-12-21 更新，覆盖历史版本的行高、固定框和描边补偿策略）
 
 - 按 Figma 框初始化尺寸，再设置文本样式和映射字体，由 Cocos 排版器决定最终尺寸；不再强制恢复框尺寸，不再添加描边边距或字号最低高度补偿；
 - `Label.fontSize` 与 `RichText.fontSize` 不乘导入倍率，并按 Figma 属性面板的显示精度最多保留两位小数；内部 `17.8873233795166` 在面板显示为 `17.89` 时写入 Cocos `17.89`，Figma `18` 与 `24.5` 仍分别写入 `18` 与 `24.5`；
 - `textAutoResize = WIDTH_AND_HEIGHT` 使用 `Overflow.NONE`、关闭自动换行；`HEIGHT` 和 `NONE` 均使用 `Overflow.RESIZE_HEIGHT`、开启自动换行；不使用 `CLAMP`、不缩小字号、不添加省略号。旧 Scene 数据缺少该字段时退回自动宽度；Figma 解析器缺省值仍为固定尺寸 `NONE`；
 - CRLF、CR、U+2028、U+2029 统一转换为 `\n`，只有实际包含 `\n` 才判定为多行；
-- 水平对齐按 Figma；普通 Label 的 `NONE` 模式竖直居中，`RESIZE_HEIGHT` 模式竖直按 Figma，不依据显式换行改变。RichText 仍按 Figma 对齐；不额外按最终字形尺寸做位置补偿；
-- `lineHeight` 采用 Figma 的 `lineHeightPx` 并四舍五入保留一位小数，不乘倍率、不强制提升到 `fontSize`，不为匹配文本框高而改写；
+- `textPlacement` 统一处理水平、竖直对齐和文字锚点。水平缺失或 `JUSTIFIED` 按左对齐，竖直缺失按顶部对齐。自动宽度 Label 强制竖直居中。显式换行和空文本不改变锚点规则。
+- `source/scene.ts` 的 `applyTextSize` 按最终字号统一计算 `lineHeight = fontSize × 1.5`。字号 17.89 对应行高 26.835，缺省字号 16 对应行高 24。Figma 的自动、固定、百分比行高和导入倍率均不参与计算。已有界面需在完整重启 Creator 后重新导入文字样式，只更新变换的节点保留旧值。
 - TTF Label 的 UITransform 高度约为 `(显式行数 + 0.26) × lineHeight`（再叠加描边扩展），是 Cocos 的 `BASELINE_RATIO` 度量结果，不代表节点位置发生偏移；BitmapFont 使用另一套度量路径。
 
 固定宽度文本由 Cocos 按导入宽度自动折行，不再根据框高猜测换行，也不提示用户强制插入换行符。字体度量差异仍可能导致与 Figma 的实际折行位置不同。描边外观继续保留，仅移除插件自行扩框的处理；RichText 保留原有 `maxWidth` 排版，不再做导入后的尺寸回写。
@@ -872,17 +904,17 @@ Frame 链接会先切换到其来源绑定的目标 Prefab，再开始任何节�
 
 ### 12.10 `Cannot set property view of #<ScrollView> which has only a getter`
 
-Cocos Creator 3.8.7 的 `ScrollView.content` 类型是 `Node`，而 `ScrollView.view` 是只读 getter：引擎通过 `content.parent` 自动取得视口的 `UITransform`。插件不得给 `view` 赋值，也不得把 `content` 的 `UITransform` 传给 `content`。正确建树顺序为 `view.addChild(content)`，再执行 `scroll.content = content`；随后读取 `scroll.view` 应得到 `view` 的 `UITransform`。
+该错误来自旧版插件给只读的 `ScrollView.view` 赋值。`1.0.83` 已停止自动生成滚动层。迁移时读取 `ScrollView.content` 节点，以定位旧的受管视口。
 
 ### 12.11 带 `list` 名称的普通容器整体偏移半宽/半高
 
-历史智能规则会仅凭 `list_` / `scroll_` 名称把普通 Frame 或 Instance 改造成 ScrollView，再把左上锚点的 view 放在中心锚点父节点的 `(0, 0)`，导致整个子树向右、向下偏移半个视口尺寸。当前规则只接受 Figma 已知的滚动方向枚举；`NONE`、未知值、`clipsContent` 和名称都不会自动改变结构。自动生成的 ScrollView 使用中心锚点并对齐 view/content 的左上边界。增量导入会清除旧误判或旧报错中留下的空 view/content、`__FigmaContent` 辅助层。
+`1.0.83` 中 `list_`、`scroll_`、`clipsContent` 和 Figma 滚动方向均不会自动生成滚动层。增量导入会清理有归属的旧 `view/content`、`__FigmaContent` 辅助层。手动选用的公共 List 保留原生关联和内部组件。
 
 ### 12.12 结构化资源节点为何自动变成 PNG 整层
 
 智能模式把 `img_hongbao_bg_mini`、`panel_reward_bg` 这类至少包含两个 ASCII 段的严格 `snake_case` 名称视为潜在设计素材边界，但不再因“出现任意一个非结构化直接子层”就整体收口。当前只有同时满足以下条件才会自动 PNG 整层：
 
-- 不是导入根节点，也不是受保护的 panel/list/layout/button/view/content 或显式 ScrollView/Layout；
+- 不是导入根节点，也不是受保护的 panel/list/layout/button/view/content 或显式滚动容器或 Layout；
 - 所有有效可见直接子层均为非结构化命名；
 - 整棵候选子树中没有 TEXT、结构化名称、运行时语义、手动 Export 或三/九宫等独立边界；
 - 子树至少包含一个真实视觉内容。
@@ -891,7 +923,7 @@ Cocos Creator 3.8.7 的 `ScrollView.content` 类型是 `Node`，而 `ScrollView.
 
 ### 12.13 Figma 手动 Export 为何自动变成 PNG 整层
 
-Figma 节点的 `exportSettings` 为非空数组，表示设计者明确把该节点当作可导出的资源边界。对非 `TEXT` 节点，智能模式因此默认选择“PNG 整层”并抑制其设计子树；这条显式意图规则不受节点显隐、结构化命名、是否为导入根节点或是否声明 ScrollView 滚动方向限制。隐藏节点仍会准备资源并导入，但 Cocos 节点为 Inactive；文字仍导入为可编辑 `Label`，缺失、空数组或非数组 Export 设置不会触发。
+Figma 节点的 `exportSettings` 为非空数组，表示设计者明确把该节点当作可导出的资源边界。对非 `TEXT` 节点，智能模式因此默认选择“PNG 整层”并抑制其设计子树；这条显式意图规则不受节点显隐、结构化命名、是否为导入根节点或是否声明滚动方向限制。隐藏节点仍会准备资源并导入，但 Cocos 节点为 Inactive；文字仍导入为可编辑 `Label`，缺失、空数组或非数组 Export 设置不会触发。
 
 插件不会照搬 Export 条目的输出细节。JPG/PNG/SVG/PDF、文件名后缀以及 SCALE/WIDTH/HEIGHT 约束都只用于确认“人工设置过 Export”；实际资源固定走 PNG，并使用插件导入倍率，默认 `1`。因此 Figma 中的 @2x、固定宽度或固定高度不会导致 Cocos 资源被二次缩放。
 
@@ -913,6 +945,16 @@ Round-trip 区域与普通导入按钮保持代码隔离；首次 Pair 只建立
 - 本轮仍遵循“不自动生成 `cc.Widget`”的既有约束；目标 Prefab 中已有的 Widget 或自定义组件不能作为 Figma 自动推断结果。
 
 ## 13. 测试与质量门禁
+
+`1.0.84`（2026-12-21）完整 `npm test` 803/803 通过，包括 Cocos 和 MCP 的构建与分发检查。场景测试从锚点、宽高、缩放和旋转反推原文字框中心，并检查数字变长时固定边、自动布局、折叠文字、隐藏文字、渲染组件切换、更新变换和增量导入。
+
+`1.0.83`（2026-12-17）完整 `npm test` 797/797 通过，含构建和 Cocos、MCP 分发检查。`node scripts/verify-batch-ui.js` 的 650px、420px 面板检查和 `git diff --check` 均通过。覆盖滚动方向、普通容器、隐藏层、椭圆平铺、旧版组件延迟移除、视口改名、手工脚本保护和公共 List 引用内部组件保留。
+
+`1.0.82`（2026-12-17）完整 `npm test` 790/790 通过，含构建及 Cocos、MCP 分发检查。测试覆盖编号属性、自定义属性、多属性、空值回退、等号保留、重复实例复用和节点名。用实际构建对 AJ 项目三个带前缀的文件名做只读匹配，全部在 `assets/textures` 找到对应原图。未修改业务资产或在 Creator 实际导入。
+
+`1.0.81`（2026-12-17）完整 `npm test` 787/787 通过，包含 Creator 与 MCP 构建、分发检查。覆盖文件及节点响应、Section 拆分、整层 PNG、单图片实例、母组件名缺失与空白、同母不同名、同实例名不同母组件、目录分隔符、本地和输出资源复用、三/九宫、独立平铺子图及手动改名。`node scripts/verify-batch-ui.js` 的 650px、420px 面板回归通过。模拟 Figma 和 Creator 接口，未在业务工程实际导入。
+
+`1.0.80`（2026-12-17）完整 `npm test` 781/781 通过，含 Creator 与 MCP 构建及分发检查。解析与模拟场景测试覆盖忽略 Figma 行高、缺省和小数字号、0.5/1/1.5/2 倍导入、单行和多行文本、增量复用 Label 后按新字号更新行高。未在业务工程实际导入。
 
 `1.0.79`（2026-12-14）完整 `npm test` 780/780 通过，含 Creator 与 MCP 构建及分发检查。用 `node scripts/verify-batch-ui.js` 在 650px、420px 宽度检查编译后的面板，验证空画框预览、切片切换、批量界面隔离和提交内容。测试使用模拟的 Creator 和 Figma 接口，未在业务工程实际导入。
 
@@ -951,14 +993,14 @@ npm test
 - 多页面文档解析和缺失边界保护；
 - 节点动作、矢量/基础形状 PNG 策略和安全 Layout 降级；
 - 结构化命名识别、全非结构化纯视觉子树 PNG 收口、语义保护、旧 merge/svg 动作归一和面板选项；
-- Figma Export 标记解析、显式 PNG 整层边界、根节点/ScrollView 生效，以及隐藏节点统一策略、Inactive 状态、TEXT/空 Export 优先级；
+- Figma Export 标记解析、显式 PNG 整层边界、根节点/滚动容器 生效，以及隐藏节点统一策略、Inactive 状态、TEXT/空 Export 优先级；
 - 嵌套 PNG 边界的动作恢复与后代抑制重算；
 - 三宫/九宫候选与真实边界；
 - Figma 三/九宫原边界优先、中心含渐变/Alpha 差异时按定义缩小、固定角保留、三宫轴/倍率、源图缓存验证、同名切片源优先及失败恢复；
 - PNG/SVG、渐变和本地同名资源；
 - 字体匹配；
-- Cocos Sprite/Mask/ScrollView/Prefab 根布局，以及普通 Sprite 的 `TRIMMED`/`CUSTOM` 尺寸模式切换；
-- 普通节点与 ScrollView 辅助节点的中心锚点、内容扩容和坐标补偿；
+- Cocos Sprite、椭圆平铺遮罩、公共 List 和 Prefab 根布局，以及普通 Sprite 的 `TRIMMED`/`CUSTOM` 尺寸模式切换；
+- 普通节点的中心锚点、滚动容器的普通布局、旧 `view/content` 的迁移及手工组件保护。
 - Figma `size`/`relativeTransform` 到 Cocos 中心锚点的位置、尺寸和角度换算，包括 `PI → 180°` 与嵌套旋转父子坐标；
 - 增量导入时 Mask/Graphics、Label/LabelOutline 的延迟销毁生命周期；
 - 统一 import planner 的角色识别、单图片/单文字折叠、Button 背景提升、冲突时保守降级以及 `panel_view` 语义保留；
@@ -1050,6 +1092,7 @@ npm test
 | MCP 使用 stdio + 本地鉴权 IPC | AI 客户端与 Cocos 主进程生命周期独立，且不能开放网络端口或任意 Creator RPC | 单文件 MCP Server 通过项目绑定描述符发现 Named Pipe/Unix Socket；随机 authToken、固定白名单和帧大小限制 |
 | MCP 节点改名合并现有策略 | name-only 写入若走默认校验会意外变成 `generate/auto/explicit:true` | 按目标 ID 原子式 read-merge-write，保留所有策略字段；根改名需显式确认 |
 | 文本不导出切图 | 保留 Label 可编辑性 | TEXT 始终 `generate` |
+| 动态文字按对齐设置锚点 | 数字和文案长度变化时保留对齐边或中心 | 用原设计框补偿坐标，保持首次定位和重复导入一致 |
 | 矢量不使用 Graphics | 任意 Figma 路径无法被简单 Graphics 准确表达 | 矢量/基础形状 PNG + Sprite |
 | Frame 链接生成 Prefab | 用户希望复制链接即得到独立 Prefab | 最外层 Frame 为根，自动打开 |
 | 不读取 Cocos 选中节点 | 避免导入到错误场景/Prefab或产生残影 | 普通导入固定 Canvas 根 |
@@ -1076,6 +1119,34 @@ npm test
 | Round-trip 面板暂时关闭但不删除实现 | 当前优先稳定单向导入，同时保留后续恢复双向能力 | 模板功能开关设为关闭，卡片隐藏且不可交互；主进程消息、协议、ledger 与测试继续保留 |
 
 ## 16. 变更记录
+
+### 2026-12-21 · `1.0.84` · 文字按对齐方式确定锚点并补偿坐标
+
+- 为保持动态数字和文案的对齐位置，`source/scene.ts` 统一推导 Label 和 RichText 的对齐与锚点。自动宽度 Label 的 Y 为 0.5。按原框和局部变换计算坐标，保留 1.5 倍行高和已有换行规则。普通非文字节点和引用 Prefab 内部组件维持原逻辑。
+- `npm test` 803/803 通过。未在业务项目执行实际导入。完整重启 Creator 后，用「生成」重新导入文字，核对所用字体的实际排版及动态文字的固定边。
+- `git diff --check` 通过。已用 `npm.cmd run deploy:local` 备份旧版并同步至 AJ 工程，`npm.cmd run deploy:local -- -VerifyOnly` 复核 69 个运行文件的 SHA-256 全部一致。
+
+### 2026-12-17 · `1.0.83` · 停用容器绘制、裁剪与自动滚动
+
+- 项目容器无需在导入时绘制填充、描边或裁剪。分析器、面板、主进程和 MCP 统一采用普通容器规则，由用户手动选择公共 List 预制体。场景脚本只为椭圆平铺图片创建辅助 Mask 和 Graphics。
+- 旧 Prefab 正常增量导入时按记录清理旧组件和滚动层，等待延迟销毁后再记录组件 ID。保留手工子节点。替换为公共 List 前先检查旧辅助层，遇到手工脚本停止更新。仅同步变换时保留旧组件。
+- `npm test` 797/797 通过，两种宽度的面板回归通过。只读核对 AJ 的 `CrossArenaMainView`，8 个 Mask 和 10 个 Graphics 均有归属记录。未改写项目资源，尚未在 Creator 内重新导入验收。
+- 已执行 `npm.cmd run deploy:local`，备份旧版并同步到 AJ 工程。`npm.cmd run deploy:local -- -VerifyOnly` 独立核对 69 个运行文件，SHA-256 全部一致。完整重启 Creator 后重新读取设计并正常增量导入。
+
+### 2026-12-17 · `1.0.82` · 修正 Figma 变体的图片资源名
+
+- 上版直接使用母组件完整名称，导致变体的属性键进入图片名。保留组件集 ID，在图片匹配和输出时提取变体值。完整测试 790/790 通过，三份项目样本均匹配成功。
+- 已用 `npm.cmd run deploy:local` 同步 AJ 工程，`-VerifyOnly` 核对 69 个运行文件的 SHA-256 全部一致。原有三张图片仍被 `CrossArenaMainView.prefab` 引用，未清理或替换。重新导入后需在 Creator 核对分隔线与宝箱的显示效果。
+
+### 2026-12-17 · `1.0.81` · 实例图片按母组件名查找和保存
+
+- 为避免同一个母组件因画框里的实例改名而重复生成图片，解析并保留组件名称。图片优先使用母组件名，无法取得时保留原实例名。同步修改面板说明。场景节点名、手动命名、Prefab 引用和增量同步身份沿用原逻辑。
+- 完整 `npm test` 787/787 及两种宽度面板回归通过。已执行 `npm.cmd run deploy:local` 同步到 AJ 项目，使用 `-VerifyOnly` 独立核对 69 个运行文件的 SHA-256 一致。已有资源不做批量迁移，实际界面视觉待 Creator 重启并重新导入后确认。
+
+### 2026-12-17 · `1.0.80` · 文本行高统一为字号的 1.5 倍
+
+- 按用户要求统一导入行距。移除 `parseTextStyle` 的像素行高读取和缺省 1.2 倍计算，`Label` 与 `RichText` 按同一规则写入字号和行高。保留换行、对齐、描边和字体映射设置。
+- 完整 `npm test` 781/781 通过。已用 `npm.cmd run deploy:local` 同步 AJ 项目插件，`-VerifyOnly` 确认 69 个运行文件的 SHA-256 一致。未操作业务资产。行高变化可能影响引擎自动排版后的文本框高度，需要在 Creator 中核对实际字体效果。
 
 ### 2026-12-14 · `1.0.79` · 手动选择空节点
 
@@ -1624,10 +1695,11 @@ npm test
 - Frame Prefab 已采用 Prefab-first：命名、最小根 UITransform、中心位置、来源绑定、打开握手、fileId 增量同步和自动选中形成完整代码链路；不再借用当前场景。
 - 普通导入不读取当前选中节点，减少误导入和残影风险。
 - 矢量与基础形状默认 PNG Sprite，不依赖 `cc.Graphics`。
+- 普通容器不生成 Mask、Graphics 和 ScrollView。公共 List 须手动选取，椭圆平铺图片仍使用独立遮罩。
 - 智能模式只在全部有效直接子层均非结构化、整棵子树为纯视觉且没有运行时/可编辑边界时收口；`panel_view` 等语义容器不会再因单个默认命名子层被压平。
 - 统一 import planner 已成为角色、原因、类型与视觉折叠的事实来源；`img/txt` 单子层折叠和 Button 背景提升具备几何、变换、父节点视觉及手动覆盖保护。
 - 折叠来源通过 `aliasFigmaIds` 共用节点；普通场景用 runtime UUID，Frame Prefab 用持久 fileId，`flattenBoundary` 区分完整吸收与背景提升，支持分层和折叠间安全增量切换。
-- Figma 手动 Export 已形成更高优先级的显式资源边界：非文字节点自动 PNG 整层，根节点、显式 ScrollView 和隐藏节点同样生效；隐藏节点最终以 Inactive 状态进入 Cocos。
+- Figma 手动 Export 已形成更高优先级的显式资源边界：非文字节点自动 PNG 整层，根节点、设置了滚动方向的容器 和隐藏节点同样生效；隐藏节点最终以 Inactive 状态进入 Cocos。
 - Figma Export 的格式、后缀及尺寸约束不会改变插件输出：整层资源固定 PNG，倍率继续由插件设置控制并默认 `1`。
 - 子树压平对用户仅暴露“PNG 整层”，旧动作值在入口兼容归一。
 - 节点策略原因和警告已在面板分开展示；RichText 可手动选择，节点策略和 Cocos 节点名覆盖按 Figma 文件与节点持久化。

@@ -4,19 +4,36 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { parseDocument, parseNode } = require('../dist/figma/parser');
 
+test('keeps the source font size and ignores Figma line height settings', () => {
+    for (const settings of [
+        { lineHeightUnit: 'PIXELS', lineHeightPx: 90 },
+        { lineHeightUnit: 'FONT_SIZE_%', lineHeightPercentFontSize: 110, lineHeightPx: 22 },
+        { lineHeightUnit: 'INTRINSIC_%', lineHeightPx: 26 },
+        {},
+    ]) {
+        const { style } = parseNode({ id: '1:2', type: 'TEXT', style: { fontSize: 20, ...settings } });
+        assert.equal(style.fontSize, 20);
+        assert.equal(style.lineHeightPx, undefined);
+    }
+});
+
 test('preserves typed component origin metadata from full file and selected node responses', () => {
-    const components = { '20:1': { key: ' local-key ', remote: false, name: 'Local' },
+    const components = { '20:1': { key: ' local-key ', remote: false, name: ' Local ' },
         '20:2': { key: 'remote-key', remote: true }, invalid: null };
     const root = { id: '1:1', type: 'FRAME', children: [{ id: '1:2', type: 'INSTANCE', componentId: '20:2' }] };
     const full = parseDocument({ components, document: { children: [root] } }, 'url', 'File');
-    assert.deepEqual(full.components, { '20:1': { key: 'local-key', remote: false },
+    assert.deepEqual(full.components, { '20:1': { key: 'local-key', remote: false, name: 'Local' },
         '20:2': { key: 'remote-key', remote: true } });
     const selected = parseDocument({ components, nodes: { '1:1': { document: root,
-        components: { '20:2': { remote: true }, '20:3': { key: 'entry-key', remote: false } },
+        components: { '20:2': { remote: true, name: 'Icon=Shop', componentSetId: '20:5' },
+            '20:3': { key: 'entry-key', remote: false } },
     } } }, 'url', 'File', '1:1');
-    assert.deepEqual(selected.components, { ...full.components, '20:3': { key: 'entry-key', remote: false } });
+    assert.deepEqual(selected.components, { ...full.components,
+        '20:2': { ...full.components['20:2'], name: 'Icon=Shop', componentSetId: '20:5' },
+        '20:3': { key: 'entry-key', remote: false } });
     assert.equal(selected.nodeById.get('1:2').componentId, '20:2');
     assert.equal(components['20:1'].key, ' local-key ', 'normalization does not mutate the REST payload');
+    assert.equal(components['20:1'].name, ' Local ');
     selected.components['20:1'].key = 'Changed';
     assert.equal(full.components['20:1'].key, 'local-key');
 });

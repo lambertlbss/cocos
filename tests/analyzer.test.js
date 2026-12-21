@@ -147,14 +147,12 @@ test('chooses editable Cocos components where fidelity is safe', () => {
     assert.equal(isVectorNode(node({ type: 'RECTANGLE' })), true);
     assert.equal(inferAction(node({ type: 'RECTANGLE' })), 'render');
     assert.equal(inferAction(node({ type: 'ELLIPSE' })), 'render');
-    assert.equal(inferKind(node({ overflowDirection: 'VERTICAL_SCROLLING' })), 'scrollView');
     assert.equal(inferKind(node({ name: 'Primary Button' })), 'button');
     assert.equal(inferKind(node({ layoutMode: 'HORIZONTAL' })), 'layout');
     assert.equal(inferKind(node({})), 'node');
     assert.equal(inferKind(node({ name: 'common_btn_close' })), 'button');
     assert.equal(inferKind(node({ name: 'scroll_rewards' })), 'node');
     assert.equal(inferKind(node({ name: 'list_rewards' })), 'node');
-    assert.equal(inferKind(node({ overflowDirection: 'vertical_scrolling' })), 'scrollView');
     assert.equal(inferKind(node({ overflowDirection: 'none' })), 'node');
     assert.equal(inferKind(node({ overflowDirection: 'UNKNOWN' })), 'node');
 });
@@ -201,7 +199,7 @@ test('treats manual Figma Export as an explicit PNG whole-layer boundary', () =>
         }],
     });
     const scrollTree = analyzeTree([scrollHost])[0].children[0];
-    assert.equal(scrollTree.kind, 'scrollView');
+    assert.equal(scrollTree.kind, 'node');
     assert.equal(scrollTree.action, 'render');
     assert.equal(scrollTree.renderSubtree, true);
     assert.match(scrollTree.warning, /PNG 整层/);
@@ -263,6 +261,24 @@ test('treats manual Figma Export as an explicit PNG whole-layer boundary', () =>
     assert.equal(inferAction(emptyExport), 'generate');
     assert.equal(emptyTree.action, 'generate');
     assert.equal(emptyTree.renderSubtree, false);
+});
+
+test('Figma scrolling preserves ordinary container structure and safe layouts for manual list selection', () => {
+    for (const overflowDirection of ['HORIZONTAL_SCROLLING', 'vertical_scrolling', 'HORIZONTAL_AND_VERTICAL_SCROLLING',
+        'HORIZONTAL', 'VERTICAL', 'BOTH']) {
+        const host = {
+            id: 'scroll:1', name: 'reward_strip', type: 'FRAME', overflowDirection, clipsContent: true,
+            absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 100 },
+            children: [{ id: 'scroll:2', name: 'Vector 2', type: 'VECTOR',
+                absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 160 } }],
+        };
+        const item = analyzeTree([node({ children: [host] })])[0].children[0];
+        assert.equal(item.kind, 'node', overflowDirection);
+        assert.equal(item.action, 'generate', overflowDirection);
+        assert.equal(item.renderSubtree, false, overflowDirection);
+        assert.equal(item.children[0].action, 'render', overflowDirection);
+        assert.equal(inferKind(node({ ...host, layoutMode: 'VERTICAL' })), 'layout', overflowDirection);
+    }
 });
 
 test('does not mistake ordinary list-named layout containers for ScrollViews', () => {
@@ -569,7 +585,7 @@ test('keeps a parent editable when an inactive child needs an independent runtim
     assert.equal(shouldRenderMessySubtree(wrapper, false), false);
 });
 
-test('does not flatten structured, hidden-noise, root, or explicit ScrollView containers', () => {
+test('does not flatten structured, hidden-noise, root, or explicitly scrolling containers', () => {
     const hiddenNoise = node({
         name: 'panel_content',
         children: [

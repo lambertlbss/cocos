@@ -108,7 +108,7 @@ test('legacy manual ScrollView overrides revert to automatic kind while preservi
     t.after(() => methods.saveNodeOverrides(fileKey, [], [override.id]));
     assert.deepEqual(await methods.saveNodeOverrides(fileKey, [override], [override.id]), [{ ...override, kind: 'auto' }]);
     const tree = [{ id: override.id, action: 'generate', kind: 'scrollView', children: [] }];
-    assert.equal(decisionMap([], tree).get(override.id).kind, 'scrollView');
+    assert.equal(decisionMap([], tree).get(override.id).kind, 'auto');
     assert.deepEqual(decisionMap([override], tree).get(override.id), {
         action: 'generate', kind: 'auto', nineSlice: false, name: 'Renamed List', explicit: true,
     });

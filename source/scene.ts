@@ -488,7 +488,7 @@ function removeGeneratedComponents(
     node: any,
     classes: any[],
     preserved: Set<any>,
-    renderClasses: any[],
+    deferredClasses: any[],
     removableFileIds?: Set<string>,
     waitForAll = false,
 ): boolean {
@@ -502,15 +502,15 @@ function removeGeneratedComponents(
             if (removableFileIds) {
                 const fileId = componentPrefabFileId(component);
                 if (!fileId || !removableFileIds.has(fileId)) {
-                    if (renderClasses.some((renderType) => component instanceof renderType)) {
+                    if (deferredClasses.some((deferredType) => component instanceof deferredType)) {
                         throw new Error(
-                            `节点“${node.name}”上的渲染组件不是 Figma Importer 创建的，已停止更新以保护手工内容。`,
+                            `节点“${node.name}”上的 ${type.name} 不是 Figma Importer 创建的，已停止更新以保护手工内容。`,
                         );
                     }
                     continue;
                 }
             }
-            if (waitForAll || renderClasses.some((renderType) => component instanceof renderType)) {
+            if (waitForAll || deferredClasses.some((deferredType) => component instanceof deferredType)) {
                 needsWait = true;
             }
             node.removeComponent(component);
@@ -532,34 +532,18 @@ async function removeObsoleteLabelOutline(node: any, cc: any): Promise<void> {
     await waitForDeferredComponentRemoval();
 }
 
-function desiredGeneratedComponents(spec: SceneNodeSpec, cc: any, node: any): Set<any> {
+function desiredGeneratedComponents(spec: SceneNodeSpec, cc: any, node: any, text?: TextPlacement): Set<any> {
     const desired = new Set<any>();
-    const clipsChildren = clipsGeneratedChildren(spec);
     if (spec.action === 'render' || spec.sprite) {
         if (!usesTiledSpriteHelper(spec) && !usesOverflowSpriteHelper(spec)) {
             desired.add(cc.Sprite);
         }
-    } else if (spec.kind === 'richText') {
-        desired.add(cc.RichText);
-    } else if (spec.kind === 'label' || spec.figmaType === 'TEXT') {
-        desired.add(cc.Label);
-    } else if (!RASTER_VECTOR_TYPES.has(spec.figmaType)) {
-        if (hasGraphicsVisual(spec) || clipsChildren) {
-            desired.add(cc.Graphics);
-        }
-        if (clipsChildren) {
-            desired.add(cc.Mask);
-        }
+    } else if (text) {
+        desired.add(text.rich ? cc.RichText : cc.Label);
     }
     const layoutMode = spec.layout?.mode;
-    if (spec.action === 'generate'
-        && spec.kind !== 'scrollView'
-        && layoutMode
-        && layoutMode !== 'NONE') {
+    if (spec.action === 'generate' && layoutMode && layoutMode !== 'NONE') {
         desired.add(cc.Layout);
-    }
-    if (spec.action === 'generate' && spec.kind === 'scrollView') {
-        desired.add(cc.ScrollView);
     }
     if (spec.kind === 'button' && !hasButtonAncestor(node, cc)) {
         desired.add(cc.Button);
@@ -677,61 +661,49 @@ function removeGeneratedOverflowVisual(node: any, guard?: PrefabOwnershipGuard):
     }
 }
 
-function removeObsoleteScrollHelpers(
+function legacyScrollViewport(node: any, cc: any): any {
+    const scroll = node.getComponent(cc.ScrollView);
+    if (!scroll) return null;
+    // A renamed viewport is still addressable through ScrollView.content.
+    // The caller checks ownership of the viewport and content before mutation.
+    const linked = scroll.content?.parent;
+    return linked?.parent === node ? linked : node.getChildByName('view');
+}
+
+function assertPrefabHelpersOwned(node: any, cc: any, guard: PrefabOwnershipGuard): void {
+    const view = legacyScrollViewport(node, cc);
+    for (const helper of node.children) {
+        if (helper !== view && !isGeneratedHelperNode(helper, node, cc)) continue;
+        assertOwnedHelperSubtree(helper, guard);
+        if (helper === view) {
+            const content = helper.getChildByName('content');
+            if (content) assertOwnedHelperNode(content, guard);
+            const linked = node.getComponent(cc.ScrollView).content;
+            if (linked && linked !== content) assertOwnedHelperNode(linked, guard);
+        }
+        if (helper.name === TILED_MASK_NODE_NAME) {
+            const tiledSprite = helper.getChildByName(TILED_SPRITE_NODE_NAME);
+            if (tiledSprite) assertOwnedHelperNode(tiledSprite, guard);
+        }
+    }
+}
+
+function removeLegacyScrollHelpers(
     node: any,
-    spec: SceneNodeSpec,
     cc: any,
     guard?: PrefabOwnershipGuard,
 ): void {
-    if (spec.kind === 'scrollView') {
-        return;
-    }
-    // A flattened node has no new child specs by design. Keep every existing
-    // child alive until removeFlattenedMappedDescendants can distinguish old
-    // Figma-mapped nodes from user-authored nodes. Otherwise destroying the
-    // helper would recursively destroy manual children at Cocos' deferred
-    // destruction boundary.
-    const preserveChildren = spec.children.length > 0 || flattensDescendants(spec);
-    const moveChildrenToNode = (container: any) => {
-        for (const child of [...container.children]) {
-            setParentKeepingWorld(child, node);
-        }
-    };
+    // Only a Prefab sync record can prove ownership of retired scroll helpers.
+    // The helper cleanup moves mapped and manual children to the ordinary node.
+    if (!guard) return;
     const legacy = node.getChildByName('__FigmaContent');
     if (legacy && !nativePrefabIdentity(legacy)) {
-        if (guard) {
-            assertOwnedHelperNode(legacy, guard);
-        }
-        if (guard || preserveChildren) {
-            moveChildrenToNode(legacy);
-        }
-        legacy.removeFromParent();
-        legacy.destroy();
+        destroyOwnedHelperSubtree(legacy, node, guard);
     }
-    const scroll = node.getComponent(cc.ScrollView);
-    const view = node.getChildByName('view');
-    const content = view?.getChildByName('content');
-    if (!scroll || !view || nativePrefabIdentity(view) || !content || nativePrefabIdentity(content)
-        || (scroll.content !== content && scroll.content != null)) {
-        return;
-    }
-    if (guard) {
-        assertOwnedHelperSubtree(view, guard);
+    const view = legacyScrollViewport(node, cc);
+    if (view && !nativePrefabIdentity(view)) {
         destroyOwnedHelperSubtree(view, node, guard);
-        return;
     }
-    if (preserveChildren) {
-        moveChildrenToNode(content);
-        for (const child of [...view.children]) {
-            if (child !== content) {
-                setParentKeepingWorld(child, node);
-            }
-        }
-    }
-    content.removeFromParent();
-    content.destroy();
-    view.removeFromParent();
-    view.destroy();
 }
 
 function framePosition(
@@ -739,7 +711,6 @@ function framePosition(
     parentFrame: Rect | undefined,
     scale: number,
     parentTransform?: any,
-    childTransform?: any,
 ): { x: number; y: number } {
     if (!parentFrame) {
         return { x: 0, y: 0 };
@@ -754,16 +725,15 @@ function framePosition(
         : parentFrame.height * scale;
     const width = frame.width * scale;
     const height = frame.height * scale;
-    const childAnchor = childTransform?.anchorPoint ?? { x: 0.5, y: 0.5 };
     return {
         // Figma coordinates are measured from the parent's top-left. Convert
         // that rectangle to the local position of the node's center anchor.
         x: (frame.x - parentFrame.x) * scale
             - parentWidth * parentAnchor.x
-            + width * childAnchor.x,
+            + width / 2,
         y: parentHeight * (1 - parentAnchor.y)
             - (frame.y - parentFrame.y) * scale
-            - height * (1 - childAnchor.y),
+            - height / 2,
     };
 }
 
@@ -801,19 +771,44 @@ function relativeTransformPosition(
     };
 }
 
+function importedDimension(value: number): number {
+    return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
 function setImportedContentSize(transform: any, width: number, height: number): void {
     // Round only at the UITransform write boundary, after scale/layout math.
     // Do not lock sizes recalculated later by Label or other runtime components.
-    transform?.setContentSize(
-        Math.round((width + Number.EPSILON) * 100) / 100,
-        Math.round((height + Number.EPSILON) * 100) / 100,
-    );
+    transform?.setContentSize(importedDimension(width), importedDimension(height));
 }
 
-function configureGeometry(node: any, spec: SceneNodeSpec, scale: number, cc: any, preserveAnchor = false): any {
+// Both coordinate paths resolve the original frame center. Move the pivot in
+// parent space once, using the same local dimensions written to UITransform.
+// A previous import or a font reflow must never become the new reference size.
+function positionFromCenter(
+    node: any, transform: any, center: { x: number; y: number },
+    spec: SceneNodeSpec, scale: number, Vec3: any,
+): void {
+    const anchor = transform.anchorPoint;
+    if (anchor && (anchor.x !== 0.5 || anchor.y !== 0.5)) {
+        const size = spec.intrinsicSize ?? spec.frame;
+        const x = importedDimension(Math.max(0, size.width * scale)) * (anchor.x - 0.5) * (node.scale?.x ?? 1);
+        const y = importedDimension(Math.max(0, size.height * scale)) * (anchor.y - 0.5) * (node.scale?.y ?? 1);
+        const radians = spec.rotation * Math.PI / 180;
+        center.x += x * Math.cos(radians) - y * Math.sin(radians);
+        center.y += x * Math.sin(radians) + y * Math.cos(radians);
+    }
+    node.setPosition(new Vec3(center.x, center.y, node.position?.z ?? 0));
+}
+
+function configureGeometry(node: any, spec: SceneNodeSpec, scale: number, cc: any, text?: TextPlacement): any {
     const { UITransform, Vec3 } = cc;
     const transform = node.getComponent(UITransform) ?? node.addComponent(UITransform);
-    if (!preserveAnchor) transform.setAnchorPoint(0.5, 0.5);
+    const keepAnchor = (spec.prefabFitToFrame && spec.prefab)
+        || (spec.action === 'transform' && (node.getComponent(cc.Label) || node.getComponent(cc.RichText)));
+    if (!keepAnchor) {
+        if (text) transform.setAnchorPoint(TEXT_ANCHOR_X[text.horizontal], TEXT_ANCHOR_Y[text.vertical]);
+        else transform.setAnchorPoint(0.5, 0.5);
+    }
     const size = spec.intrinsicSize ?? spec.frame;
     setImportedContentSize(
         transform,
@@ -825,17 +820,7 @@ function configureGeometry(node: any, spec: SceneNodeSpec, scale: number, cc: an
         ? { x: 0, y: 0 }
         : relativeTransformPosition(spec, scale, parentTransform)
             ?? framePosition(spec.frame, spec.parentFrame, scale, parentTransform);
-    if (preserveAnchor) {
-        // Geometry above places the Figma center. Convert it to the retained
-        // Prefab anchor in the parent coordinate system.
-        const anchor = transform.anchorPoint ?? { x: 0.5, y: 0.5 };
-        const x = transform.width * (anchor.x - 0.5) * (node.scale?.x ?? 1);
-        const y = transform.height * (anchor.y - 0.5) * (node.scale?.y ?? 1);
-        const radians = spec.rotation * Math.PI / 180;
-        position.x += x * Math.cos(radians) - y * Math.sin(radians);
-        position.y += x * Math.sin(radians) + y * Math.cos(radians);
-    }
-    node.setPosition(new Vec3(position.x, position.y, node.position?.z ?? 0));
+    positionFromCenter(node, transform, position, spec, scale, Vec3);
     node.setRotationFromEuler(0, 0, spec.rotation);
     node.active = spec.visible;
     return transform;
@@ -853,10 +838,6 @@ function visibleSolidPaint(paints: FigmaPaint[]): FigmaPaint | undefined {
         && (paint.color?.a ?? 1) > 0);
 }
 
-function visibleSolidFill(spec: SceneNodeSpec): FigmaPaint | undefined {
-    return visibleSolidPaint(spec.fills);
-}
-
 function firstTextFill(paints: FigmaPaint[]): FigmaPaint | undefined {
     // Figma's paint array is back-to-front: the panel's top fill is last.
     // Native text keeps the first usable solid in panel order, without mixing
@@ -864,56 +845,8 @@ function firstTextFill(paints: FigmaPaint[]): FigmaPaint | undefined {
     return visibleSolidPaint([...paints].reverse());
 }
 
-function validSolidStroke(spec: SceneNodeSpec): FigmaPaint | undefined {
-    return spec.strokeWeight > 0 ? visibleSolidPaint(spec.strokes) : undefined;
-}
-
-function roundedStrokeWidth(weight: number, scale: number, minimum: number): number {
-    // Match imported size precision; round after scaling and preserve existing minimums.
-    return Math.round((Math.max(minimum, weight * scale) + Number.EPSILON) * 100) / 100;
-}
-
-function hasGraphicsVisual(spec: SceneNodeSpec): boolean {
-    return Boolean(visibleSolidFill(spec) || validSolidStroke(spec));
-}
-
-function drawGraphics(graphics: any, spec: SceneNodeSpec, scale: number, cc: any): void {
-    const fill = visibleSolidFill(spec);
-    const stroke = validSolidStroke(spec);
-    if (!fill && !stroke) {
-        return;
-    }
-    const width = spec.frame.width * scale;
-    const height = spec.frame.height * scale;
-    const radius = Math.max(
-        0,
-        Math.min(Math.min(...spec.cornerRadii) * scale, width / 2, height / 2),
-    );
-    if (spec.figmaType === 'ELLIPSE') {
-        graphics.ellipse(0, 0, width / 2, height / 2);
-    } else if (radius > 0) {
-        graphics.roundRect(-width / 2, -height / 2, width, height, radius);
-    } else {
-        graphics.rect(-width / 2, -height / 2, width, height);
-    }
-    if (fill?.color) {
-        graphics.fillColor = toColor(cc.Color, fill.color, fill.opacity ?? 1);
-        graphics.fill();
-    }
-    if (stroke?.color) {
-        graphics.lineWidth = roundedStrokeWidth(spec.strokeWeight, scale, 0.5);
-        graphics.strokeColor = toColor(cc.Color, stroke.color, stroke.opacity ?? 1);
-        graphics.stroke();
-    }
-}
-
-function configureGraphics(node: any, spec: SceneNodeSpec, scale: number, cc: any): void {
-    const existing = node.getComponent(cc.Graphics);
-    const graphics = existing ?? node.addComponent(cc.Graphics);
-    if (!existing) sessionMaskComponents.add(graphics);
-    graphics.enabled = true;
-    graphics.clear();
-    drawGraphics(graphics, spec, scale, cc);
+function labelOutlineWidth(weight: number, scale: number): number {
+    return Math.round((Math.max(1, weight * scale) + Number.EPSILON) * 100) / 100;
 }
 
 function normalizeLabelText(characters: string | undefined): string {
@@ -922,53 +855,52 @@ function normalizeLabelText(characters: string | undefined): string {
         .replace(/[\r\u2028\u2029]/g, '\n');
 }
 
-function applyTextAlignment(component: any, style: SceneNodeSpec['textStyle'], renderer: any): void {
-    // Cocos has no JUSTIFIED alignment: unsupported/missing values use LEFT/TOP.
-    component.horizontalAlign = style?.textAlignHorizontal === 'CENTER'
-        ? renderer.HorizontalAlign.CENTER
-        : style?.textAlignHorizontal === 'RIGHT'
-            ? renderer.HorizontalAlign.RIGHT
-            : renderer.HorizontalAlign.LEFT;
-    component.verticalAlign = style?.textAlignVertical === 'CENTER'
-        ? renderer.VerticalAlign.CENTER
-        : style?.textAlignVertical === 'BOTTOM'
-            ? renderer.VerticalAlign.BOTTOM
-            : renderer.VerticalAlign.TOP;
+const TEXT_ANCHOR_X = { LEFT: 0, CENTER: 0.5, RIGHT: 1 };
+const TEXT_ANCHOR_Y = { TOP: 1, CENTER: 0.5, BOTTOM: 0 };
+
+interface TextPlacement {
+    rich: boolean;
+    wrap: boolean;
+    horizontal: keyof typeof TEXT_ANCHOR_X;
+    vertical: keyof typeof TEXT_ANCHOR_Y;
 }
 
-function figmaPanelFontSize(value: number | undefined): number {
+/** Resolve alignment once for both the renderer and its UITransform. */
+function textPlacement(spec: SceneNodeSpec): TextPlacement | undefined {
+    if (spec.action !== 'generate' || spec.sprite || spec.prefab) return;
+    const rich = spec.kind === 'richText';
+    if (!rich && spec.kind !== 'label' && spec.figmaType !== 'TEXT') return;
+    const { textAutoResize, textAlignHorizontal, textAlignVertical } = spec.textStyle ?? {};
+    // Figma NONE is a fixed-width box. Auto-width Labels always center vertically.
+    const wrap = textAutoResize === 'HEIGHT' || textAutoResize === 'NONE';
+    return {
+        rich, wrap,
+        horizontal: textAlignHorizontal === 'RIGHT' || textAlignHorizontal === 'CENTER'
+            ? textAlignHorizontal : 'LEFT',
+        vertical: !rich && !wrap ? 'CENTER'
+            : textAlignVertical === 'BOTTOM' || textAlignVertical === 'CENTER' ? textAlignVertical : 'TOP',
+    };
+}
+
+function applyTextSize(component: { fontSize: number; lineHeight: number }, value: number | undefined): void {
     const fontSize = typeof value === 'number' && Number.isFinite(value) ? value : 16;
-    return Math.round((fontSize + Number.EPSILON) * 100) / 100;
+    // Round once to Figma's displayed size. Keep the full 1.5× result for fractional sizes.
+    const hundredths = Math.round((fontSize + Number.EPSILON) * 100);
+    component.fontSize = hundredths / 100;
+    component.lineHeight = (hundredths * 1.5) / 100;
 }
 
-function figmaPanelLineHeight(value: number | undefined): number {
-    const lineHeight = typeof value === 'number' && Number.isFinite(value) ? value : 16;
-    // Preserve Figma's pixel line height independently of import scale and
-    // engine-computed content size; only round to one decimal place.
-    return Math.round((lineHeight + Number.EPSILON) * 10) / 10;
-}
-
-function configureLabel(node: any, spec: SceneNodeSpec, scale: number, cc: any): void {
+function configureLabel(node: any, spec: SceneNodeSpec, scale: number, cc: any, text: TextPlacement): void {
     const { Label } = cc;
     const label = node.getComponent(Label) ?? node.addComponent(Label);
     const style = spec.textStyle ?? {};
     const characters = normalizeLabelText(spec.characters);
-    // Figma NONE means a fixed box, not Cocos Overflow.NONE. Both fixed-width
-    // modes wrap and grow vertically; missing legacy metadata stays auto-width.
-    const wrap = style.textAutoResize === 'HEIGHT' || style.textAutoResize === 'NONE';
-    // Figma stores more precision than its panel displays. Match the visible
-    // design value (up to two decimals) instead of leaking its internal float.
-    label.fontSize = figmaPanelFontSize(style.fontSize);
-    label.lineHeight = figmaPanelLineHeight(style.lineHeightPx ?? style.fontSize);
+    applyTextSize(label, style.fontSize);
     label.spacingX = (style.letterSpacing ?? 0) * scale;
-    label.overflow = wrap ? Label.Overflow.RESIZE_HEIGHT : Label.Overflow.NONE;
-    label.enableWrapText = wrap;
-    applyTextAlignment(label, style, Label);
-    // Auto-width labels use a centered vertical baseline regardless of Figma's
-    // vertical alignment. Fixed-width wrapping labels retain the Figma setting.
-    if (label.overflow === Label.Overflow.NONE) {
-        label.verticalAlign = Label.VerticalAlign.CENTER;
-    }
+    label.overflow = text.wrap ? Label.Overflow.RESIZE_HEIGHT : Label.Overflow.NONE;
+    label.enableWrapText = text.wrap;
+    label.horizontalAlign = Label.HorizontalAlign[text.horizontal];
+    label.verticalAlign = Label.VerticalAlign[text.vertical];
     label.string = characters;
     label.enableOutline = false;
     label.color = toColor(cc.Color, { r: 1, g: 1, b: 1, a: 1 });
@@ -980,20 +912,20 @@ function configureLabel(node: any, spec: SceneNodeSpec, scale: number, cc: any):
     if (stroke?.color && spec.strokeWeight > 0) {
         label.enableOutline = true;
         label.outlineColor = toColor(cc.Color, stroke.color, stroke.opacity ?? 1);
-        label.outlineWidth = roundedStrokeWidth(spec.strokeWeight, scale, 1);
+        label.outlineWidth = labelOutlineWidth(spec.strokeWeight, scale);
     }
 }
 
-function configureRichText(node: any, spec: SceneNodeSpec, scale: number, cc: any): void {
+function configureRichText(node: any, spec: SceneNodeSpec, scale: number, cc: any, text: TextPlacement): void {
     const { RichText } = cc;
     const richText = node.getComponent(RichText) ?? node.addComponent(RichText);
     const style = spec.textStyle ?? {};
     richText.string = normalizeLabelText(spec.characters);
-    richText.fontSize = figmaPanelFontSize(style.fontSize);
-    richText.lineHeight = figmaPanelLineHeight(style.lineHeightPx ?? style.fontSize);
+    applyTextSize(richText, style.fontSize);
     richText.maxWidth = Math.max(0, spec.frame.width * scale);
     richText.handleTouchEvent = false;
-    applyTextAlignment(richText, style, RichText);
+    richText.horizontalAlign = RichText.HorizontalAlign[text.horizontal];
+    richText.verticalAlign = RichText.VerticalAlign[text.vertical];
     richText.fontFamily = style.fontFamily ?? '';
     richText.useSystemFont = !spec.fontUuid;
     richText.fontColor = toColor(cc.Color, { r: 1, g: 1, b: 1, a: 1 });
@@ -1207,7 +1139,7 @@ async function configureTiledSpriteHelper(
         tiledMask.setPosition(new cc.Vec3(0, 0, 0));
         tiledMask.setRotationFromEuler(0, 0, 0);
         tiledMask.setScale(new cc.Vec3(1, 1, 1));
-        configureClip(tiledMask, spec, cc, 'tiled-helper', guard);
+        configureTiledEllipseMask(tiledMask, spec, cc, guard);
         tiledMask.setSiblingIndex(0);
     } else if (tiledMask) {
         for (const child of [...tiledMask.children]) {
@@ -1403,12 +1335,10 @@ function assertMaskComponentsOwned(node: any, cc: any, guard?: PrefabOwnershipGu
     }
 }
 
-function configureClip(
-    node: any, spec: SceneNodeSpec, cc: any, target: MaskTarget = 'node', guard?: PrefabOwnershipGuard,
+function configureTiledEllipseMask(
+    node: any, spec: SceneNodeSpec, cc: any, guard?: PrefabOwnershipGuard,
 ): void {
-    const decision = shouldGenerateMask(spec, target);
-    if (!decision.shouldMask) return;
-    if (target !== 'node') logMaskDecision(spec, target);
+    logMaskDecision(spec, 'tiled-helper');
     assertMaskComponentsOwned(node, cc, guard);
     // Provision Graphics even for inactive nodes so ownership is captured now,
     // not lost when Mask.onLoad creates its renderer on a later activation.
@@ -1419,14 +1349,7 @@ function configureClip(
     // type stays unchanged (its public setter does not redraw identical types).
     const mask = node.getComponent(cc.Mask) ?? node.addComponent(cc.Mask);
     sessionMaskComponents.add(mask);
-    const maskType = decision.maskType === 'ellipse'
-        ? cc.Mask.Type.GRAPHICS_ELLIPSE ?? cc.Mask.Type.ELLIPSE
-        : cc.Mask.Type.GRAPHICS_RECT ?? cc.Mask.Type.RECT;
-    setMaskShapeSafely(mask, maskType);
-}
-
-function clipsGeneratedChildren(spec: SceneNodeSpec): boolean {
-    return shouldGenerateMask(spec).shouldMask;
+    setMaskShapeSafely(mask, cc.Mask.Type.GRAPHICS_ELLIPSE ?? cc.Mask.Type.ELLIPSE);
 }
 
 function hasButtonAncestor(node: any, cc: any): boolean {
@@ -1446,144 +1369,12 @@ function configureButton(node: any, spec: SceneNodeSpec, cc: any): void {
     }
 }
 
-function configureScroll(
-    node: any,
-    spec: SceneNodeSpec,
-    transform: any,
-    scale: number,
-    cc: any,
-    guard?: PrefabOwnershipGuard,
-): any {
-    if (!shouldGenerateMask(spec, 'scroll-view').shouldMask) {
-        return node;
-    }
-    const { Node, UITransform, ScrollView } = cc;
-    let view = node.getChildByName('view');
-    let content = view?.getChildByName('content') ?? null;
-    if (view && guard) {
-        assertOwnedHelperSubtree(view, guard);
-        if (content) {
-            assertOwnedHelperNode(content, guard);
-        }
-    }
-    const scroll = node.getComponent(ScrollView) ?? node.addComponent(ScrollView);
-    if (!view) {
-        view = new Node('view');
-        view.layer = node.layer;
-        node.addChild(view);
-    }
-    const viewTransform = view.getComponent(UITransform) ?? view.addComponent(UITransform);
-    viewTransform.setAnchorPoint(0.5, 0.5);
-    setImportedContentSize(viewTransform, transform.contentSize.width, transform.contentSize.height);
-    view.setPosition(0, 0, 0);
-    configureClip(view, spec, cc, 'scroll-view', guard);
-    if (!content) {
-        content = new Node('content');
-        content.layer = node.layer;
-        view.addChild(content);
-    }
-    const contentTransform = content.getComponent(UITransform) ?? content.addComponent(UITransform);
-    const previousLayout = content.getComponent(cc.Layout);
-    const nextLayoutMode = spec.layout?.mode;
-    if (previousLayout && (!nextLayoutMode || nextLayoutMode === 'NONE')) {
-        if (guard) {
-            assertOwnedGeneratedComponent(previousLayout, guard, content.name);
-        }
-        content.removeComponent(previousLayout);
-    }
-    contentTransform.setAnchorPoint(0.5, 0.5);
-    sizeAndPositionScrollContent(content, contentTransform, spec, transform, scale);
-    const legacy = node.getChildByName('__FigmaContent');
-    if (legacy && legacy !== content) {
-        if (guard) {
-            assertOwnedHelperNode(legacy, guard);
-        }
-        for (const child of [...legacy.children]) {
-            setParentKeepingWorld(child, content);
-        }
-        legacy.removeFromParent();
-        legacy.destroy();
-    }
-    // Cocos Creator 3.8.7 expects the content Node here. ScrollView.view is a
-    // getter derived from content.parent and must never be assigned directly.
-    if (scroll.content === content) {
-        scroll.content = null;
-    }
-    scroll.content = content;
-    const axes = scrollAxes(spec);
-    scroll.horizontal = axes.horizontal;
-    scroll.vertical = axes.vertical;
-    return content;
-}
-
-function scrollAxes(spec: SceneNodeSpec): { horizontal: boolean; vertical: boolean } {
-    const direction = spec.overflowDirection && spec.overflowDirection !== 'NONE'
-        ? spec.overflowDirection.trim().toUpperCase()
-        : 'VERTICAL_SCROLLING';
-    if (direction === 'HORIZONTAL' || direction === 'HORIZONTAL_SCROLLING') {
-        return { horizontal: true, vertical: false };
-    }
-    if (direction === 'BOTH'
-        || direction === 'HORIZONTAL_AND_VERTICAL'
-        || direction === 'HORIZONTAL_AND_VERTICAL_SCROLLING') {
-        return { horizontal: true, vertical: true };
-    }
-    return { horizontal: false, vertical: true };
-}
-
-function sizeAndPositionScrollContent(
-    content: any,
-    contentTransform: any,
-    spec: SceneNodeSpec,
-    viewport: any,
-    scale: number,
-): void {
-    const viewportWidth = Math.max(0, Number(viewport.contentSize?.width) || 0);
-    const viewportHeight = Math.max(0, Number(viewport.contentSize?.height) || 0);
-    const childRight = spec.children.map((child) =>
-        (child.frame.x - spec.frame.x + child.frame.width) * scale);
-    const childBottom = spec.children.map((child) =>
-        (child.frame.y - spec.frame.y + child.frame.height) * scale);
-    const axes = scrollAxes(spec);
-    const contentWidth = axes.horizontal
-        ? Math.max(viewportWidth, 0, ...childRight)
-        : viewportWidth;
-    const contentHeight = axes.vertical
-        ? Math.max(viewportHeight, 0, ...childBottom)
-        : viewportHeight;
-    setImportedContentSize(contentTransform, contentWidth, contentHeight);
-    // Both helpers use Cocos' default center anchor. Move an oversized content
-    // node so its top-left still coincides with the viewport's top-left.
-    content.setPosition(
-        (contentTransform.contentSize.width - viewportWidth) / 2,
-        (viewportHeight - contentTransform.contentSize.height) / 2,
-        0,
-    );
-}
-
-function finalizeScroll(
-    node: any,
-    spec: SceneNodeSpec,
-    content: any,
-    viewport: any,
-    scale: number,
-    cc: any,
-): void {
-    if (spec.kind !== 'scrollView' || content === node) {
-        return;
-    }
-    const transform = content.getComponent(cc.UITransform);
-    if (!transform) {
-        return;
-    }
-    sizeAndPositionScrollContent(content, transform, spec, viewport, scale);
-}
-
 function countSpecs(specs: SceneNodeSpec[]): number {
     return specs.reduce((total, spec) => total + 1 + countSpecs(spec.children), 0);
 }
 
-function centerInCanvas(node: any, canvas: any, UITransform: any, Vec3: any): void {
+function centerInCanvas(node: any, canvas: any, spec: SceneNodeSpec, scale: number, cc: any): void {
+    const { UITransform, Vec3 } = cc;
     const nodeTransform = node.getComponent(UITransform);
     const canvasTransform = canvas?.getComponent(UITransform);
     if (!nodeTransform || !canvasTransform) {
@@ -1596,6 +1387,13 @@ function centerInCanvas(node: any, canvas: any, UITransform: any, Vec3: any): vo
     const width = Number(canvasSize?.width) > 0 ? Number(canvasSize.width) : 640;
     const height = Number(canvasSize?.height) > 0 ? Number(canvasSize.height) : 1136;
     const canvasAnchor = canvasTransform.anchorPoint ?? { x: 0.5, y: 0.5 };
+    if (!spec.prefab && (node.getComponent(cc.Label) || node.getComponent(cc.RichText))) {
+        positionFromCenter(node, nodeTransform, {
+            x: width * (0.5 - canvasAnchor.x),
+            y: height * (0.5 - canvasAnchor.y),
+        }, spec, scale, Vec3);
+        return;
+    }
     const nodeAnchor = nodeTransform.anchorPoint ?? { x: 0.5, y: 0.5 };
     const x = width * (0.5 - canvasAnchor.x)
         - nodeTransform.width * (0.5 - nodeAnchor.x);
@@ -1639,8 +1437,7 @@ function removeStalePrefabNodes(
         }
     }
     const staleIds = new Set(stale.keys());
-    for (const node of stale.values()) {
-        if (directNodes.has(node)) continue;
+    const assertRemovable = (node: any) => {
         for (const component of nodeComponents(node)) {
             const componentFileId = componentPrefabFileId(component);
             if (!componentFileId || !previousComponentFileIds.has(componentFileId)) {
@@ -1649,6 +1446,15 @@ function removeStalePrefabNodes(
                 );
             }
         }
+        for (const child of node.children) {
+            const id = nodePrefabFileId(child);
+            if (id && previousHelperFileIds.has(id) && !nativePrefabIdentity(child)) {
+                assertRemovable(child);
+            }
+        }
+    };
+    for (const node of stale.values()) {
+        if (!directNodes.has(node)) assertRemovable(node);
     }
     const salvageManualDescendants = (container: any, survivorParent: any) => {
         if (directNodes.has(container)) return;
@@ -1755,14 +1561,15 @@ function capturePrefabSync(
             return;
         }
         const parent = node.parent;
+        const existingFileId = nodePrefabFileId(node);
+        // A transform-only update must retain ownership even after a helper rename.
+        const knownHelper = Boolean(existingFileId && previousHelpers.has(existingFileId));
         if (!parent
             || (!mappedUuids.has(parent.uuid) && !managedHelperRuntimeUuids.has(parent.uuid))
-            || !isGeneratedHelperNode(node, parent, cc)) {
+            || (!knownHelper && !isGeneratedHelperNode(node, parent, cc))) {
             return;
         }
-        const existingFileId = nodePrefabFileId(node);
-        if (preexistingNodeUuids.has(node.uuid)
-            && (!existingFileId || !previousHelpers.has(existingFileId))) {
+        if (preexistingNodeUuids.has(node.uuid) && !knownHelper) {
             throw new Error(
                 `节点“${parent.name}”下存在与导入辅助节点同名的手工节点“${node.name}”，已停止同步。`,
             );
@@ -1803,26 +1610,13 @@ function refreshPrefabLayouts(
         if (!node) {
             return;
         }
-        const childParent = spec.kind === 'scrollView'
-            ? node.getChildByName('view')?.getChildByName('content') ?? node
-            : node;
         const layoutMode = spec.layout?.mode;
         const layout = spec.action === 'generate' && layoutMode && layoutMode !== 'NONE'
-            ? childParent.getComponent(cc.Layout)
+            ? node.getComponent(cc.Layout)
             : null;
         layout?.updateLayout();
         if (layout) {
-            applyCounterAlignment(childParent, spec, nodeMap, scale, cc);
-        }
-        if (spec.kind === 'scrollView' && childParent !== node) {
-            finalizeScroll(
-                node,
-                spec,
-                childParent,
-                node.getComponent(cc.UITransform),
-                scale,
-                cc,
-            );
+            applyCounterAlignment(node, spec, nodeMap, scale, cc);
         }
         spec.children.forEach(visit);
     };
@@ -1959,6 +1753,8 @@ export const methods = {
             Button,
             UIOpacity,
         ];
+        // Wait for legacy components to disappear before capturing managed fileIds.
+        const deferredClasses = [Mask, Graphics, Sprite, Label, RichText, ScrollView];
         const nodeMap: Record<string, string> = {};
         let created = 0;
         let updated = 0;
@@ -2069,6 +1865,19 @@ export const methods = {
             }
             const previousDirect = node && (prefabContext ? directPrefabNodes.has(node) : Boolean(nativePrefabIdentity(node)));
             const previousSiblingIndex = node?.parent === nodeParent ? nodeParent.children.indexOf(node) : -1;
+            if (node && !previousDirect && prefabOwnershipGuard && spec.action !== 'transform') {
+                // A common List replaces the whole slot before the usual node update.
+                assertPrefabHelpersOwned(node, cc, prefabOwnershipGuard);
+            } else if (node && !previousDirect && !prefabOwnershipGuard && spec.action !== 'transform') {
+                if (node.getComponent(ScrollView)) {
+                    throw new Error(`节点“${node.name}”上的 ScrollView 缺少导入器归属记录，已停止更新以保护手工组件。`);
+                }
+                assertMaskComponentsOwned(node, cc);
+                for (const helper of node.children.filter((child: any) =>
+                    isGeneratedHelperNode(child, node, cc))) {
+                    assertMaskComponentsOwned(helper, cc);
+                }
+            }
             if (spec.prefabFitToFrame && spec.prefab) {
                 const identity = previousDirect ? nativePrefabIdentity(node) : undefined;
                 const reusable = identity?.assetUuid === normalizeCocosUuid(spec.prefab.uuid) && Boolean(node.getComponent(UITransform));
@@ -2083,7 +1892,7 @@ export const methods = {
                     }
                     instance.parent = nodeParent;
                     instance.name = cleanName(spec.name);
-                    configureGeometry(instance, spec, payload.scale, cc, true);
+                    configureGeometry(instance, spec, payload.scale, cc);
                     if (!reusable && previousSiblingIndex >= 0) instance.setSiblingIndex(previousSiblingIndex);
                     if (spec.opacity >= 0.999 && instance.getComponent(UIOpacity)) {
                         instance.getComponent(UIOpacity).opacity = 255;
@@ -2132,17 +1941,6 @@ export const methods = {
             } else {
                 updated += 1;
             }
-            if (spec.action !== 'transform' && !prefabOwnershipGuard) {
-                if (node.getComponent(Mask) || clipsGeneratedChildren(spec)) {
-                    assertMaskComponentsOwned(node, cc);
-                }
-                // Include generated view/tiled helpers before any deletion or
-                // reconfiguration. Never infer ownership from their names alone.
-                for (const helper of node.children.filter((child: any) =>
-                    isGeneratedHelperNode(child, node, cc))) {
-                    if (helper.getComponent(Mask)) assertMaskComponentsOwned(helper, cc);
-                }
-            }
             if (prefabOwnershipGuard && existed) {
                 const existingTransform = node.getComponent(UITransform);
                 if (existingTransform) {
@@ -2153,23 +1951,6 @@ export const methods = {
                     );
                 }
                 if (spec.action !== 'transform') {
-                    for (const helper of node.children.filter((child: any) =>
-                        isGeneratedHelperNode(child, node, cc)
-                        || (spec.kind === 'scrollView' && child.name === 'view'))) {
-                        assertOwnedHelperSubtree(helper, prefabOwnershipGuard);
-                        if (spec.kind === 'scrollView' && helper.name === 'view') {
-                            const content = helper.getChildByName?.('content');
-                            if (content) {
-                                assertOwnedHelperNode(content, prefabOwnershipGuard);
-                            }
-                        }
-                        if (helper.name === TILED_MASK_NODE_NAME) {
-                            const tiledSprite = helper.getChildByName?.(TILED_SPRITE_NODE_NAME);
-                            if (tiledSprite) {
-                                assertOwnedHelperNode(tiledSprite, prefabOwnershipGuard);
-                            }
-                        }
-                    }
                     for (const component of nodeComponents(node)) {
                         if (generatedClasses.includes(component.constructor)) {
                             assertOwnedGeneratedComponent(
@@ -2190,7 +1971,8 @@ export const methods = {
             for (const figmaId of figmaIdsForSpec(spec)) {
                 nodeMap[figmaId] = node.uuid;
             }
-            configureGeometry(node, spec, payload.scale, cc);
+            const text = textPlacement(spec);
+            configureGeometry(node, spec, payload.scale, cc, text);
 
             if (spec.prefab) {
                 if (prefabContext) ensureNodePrefabInfo(node, prefabRoot, cc);
@@ -2234,10 +2016,10 @@ export const methods = {
                 // Both carriers and empty nodes drop the previous Figma visual.
                 // Empty nodes also need deferred Layout/Button/opacity removal to
                 // finish before we capture the final geometry and ownership IDs.
-                removeObsoleteScrollHelpers(node, { ...spec, kind: 'node' }, cc, prefabOwnershipGuard);
+                removeLegacyScrollHelpers(node, cc, prefabOwnershipGuard);
                 await removeObsoleteLabelOutline(node, cc);
                 if (removeGeneratedComponents(node, generatedClasses, new Set(),
-                    [Graphics, Sprite, Label, RichText], prefabContext ? previousManagedComponents : undefined,
+                    deferredClasses, prefabContext ? previousManagedComponents : undefined,
                     spec.action === 'empty')) {
                     await waitForDeferredComponentRemoval();
                 }
@@ -2256,26 +2038,17 @@ export const methods = {
                 return node;
             }
             if (spec.action !== 'transform') {
-                removeObsoleteScrollHelpers(node, spec, cc, prefabOwnershipGuard);
+                removeLegacyScrollHelpers(node, cc, prefabOwnershipGuard);
                 await removeObsoleteLabelOutline(node, cc);
-                const preserved = desiredGeneratedComponents(spec, cc, node);
-                // Mask owns and disables its shared Graphics during the
-                // deferred onDisable phase. If clipping was removed but a
-                // normal Graphics renderer is still desired, recreate that
-                // renderer only after the old Mask lifecycle has completed.
-                if (!preserved.has(Mask)
-                    && node.getComponent(Mask)
-                    && preserved.has(Graphics)) {
-                    preserved.delete(Graphics);
-                }
-                const removedRenderComponent = removeGeneratedComponents(
+                const preserved = desiredGeneratedComponents(spec, cc, node, text);
+                const needsWait = removeGeneratedComponents(
                     node,
                     generatedClasses,
                     preserved,
-                    [Graphics, Sprite, Label, RichText],
+                    deferredClasses,
                     prefabContext ? previousManagedComponents : undefined,
                 );
-                if (removedRenderComponent) {
+                if (needsWait) {
                     await waitForDeferredComponentRemoval();
                 }
                 removeGeneratedBackground(node, prefabOwnershipGuard);
@@ -2287,8 +2060,7 @@ export const methods = {
                 if (!overflowSpriteHelper) {
                     removeGeneratedOverflowVisual(node, prefabOwnershipGuard);
                 }
-                configureGeometry(node, spec, payload.scale, cc);
-                const clipsChildren = clipsGeneratedChildren(spec);
+                configureGeometry(node, spec, payload.scale, cc, text);
                 if (spec.action === 'render' || spec.sprite) {
                     if (!spec.sprite) {
                         throw new Error(`PNG 整层节点“${spec.name}”没有绑定 SpriteFrame，资源可能未成功导入。`);
@@ -2312,8 +2084,8 @@ export const methods = {
                     } else {
                         await configureSprite(node, spec, payload.scale, cc);
                     }
-                } else if (spec.kind === 'richText') {
-                    configureRichText(node, spec, payload.scale, cc);
+                } else if (text?.rich) {
+                    configureRichText(node, spec, payload.scale, cc, text);
                     const richText = node.getComponent(RichText);
                     if (spec.fontUuid) {
                         const font = await loadAsset(cc.assetManager, spec.fontUuid);
@@ -2326,8 +2098,8 @@ export const methods = {
                     } else {
                         richText.font = null;
                     }
-                } else if (spec.kind === 'label' || spec.figmaType === 'TEXT') {
-                    configureLabel(node, spec, payload.scale, cc);
+                } else if (text) {
+                    configureLabel(node, spec, payload.scale, cc, text);
                     if (spec.fontUuid) {
                         const label = node.getComponent(Label);
                         label.font = await loadAsset(cc.assetManager, spec.fontUuid);
@@ -2336,50 +2108,34 @@ export const methods = {
                     }
                 } else if (RASTER_VECTOR_TYPES.has(spec.figmaType)) {
                     throw new Error(`矢量节点“${spec.name}”没有绑定 SpriteFrame，PNG 资源可能未成功导入。`);
-                } else if (clipsChildren) {
-                    configureClip(node, spec, cc, 'node', prefabOwnershipGuard);
-                } else if (hasGraphicsVisual(spec)) {
-                    configureGraphics(node, spec, payload.scale, cc);
                 }
                 configureOpacity(node, spec, cc);
                 configureButton(node, spec, cc);
             }
 
-            const transform = node.getComponent(UITransform);
-            const childParent = spec.action === 'transform'
-                ? node
-                : configureScroll(
-                    node,
-                    spec,
-                    transform,
-                    payload.scale,
-                    cc,
-                    prefabOwnershipGuard,
-                );
             if (spec.action === 'generate') {
-                configureLayout(childParent, spec, payload.scale, cc);
+                configureLayout(node, spec, payload.scale, cc);
             }
             for (const child of spec.children) {
-                await build(child, childParent);
+                await build(child, node);
             }
             if (prefabContext) {
                 reorderFigmaChildren(
-                    childParent,
+                    node,
                     spec.children.map((child) => {
                         const uuid = nodeMap[child.figmaId];
-                        return uuid ? findByUuid(childParent, uuid) : null;
+                        return uuid ? findByUuid(node, uuid) : null;
                     }),
                 );
             }
             const layoutMode = spec.layout?.mode;
             const layout = spec.action === 'generate' && layoutMode && layoutMode !== 'NONE'
-                ? childParent.getComponent(Layout)
+                ? node.getComponent(Layout)
                 : null;
             layout?.updateLayout();
             if (layout) {
-                applyCounterAlignment(childParent, spec, nodeMap, payload.scale, cc);
+                applyCounterAlignment(node, spec, nodeMap, payload.scale, cc);
             }
-            finalizeScroll(node, spec, childParent, transform, payload.scale, cc);
             if (!existed && spec.action === 'transform') {
                 node.name += ' · Transform';
             }
@@ -2409,7 +2165,7 @@ export const methods = {
             if (directRoot) {
                 nodeMap.__root__ = importRoot.uuid;
                 if (payload.centerInCanvas && canvas) {
-                    centerInCanvas(importRoot, canvas, UITransform, cc.Vec3);
+                    centerInCanvas(importRoot, canvas, roots[0], payload.scale, cc);
                 }
             }
             const retainedUuids = new Set(Object.values(nodeMap));

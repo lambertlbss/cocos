@@ -42,6 +42,7 @@ import {
     AssetWriter,
     RASTER_IMAGE_EXTENSIONS,
     detectImageExtension,
+    imageResourceName,
     resolveAssetUuid,
     sanitizeAssetName,
     type RasterImageExtension,
@@ -561,7 +562,7 @@ export function decisionMap(overrides: ImportOverride[], tree: TreeNodeDto[]): M
             if (node.patchCandidate) figmaSlices.add(node.id);
             decisions.set(node.id, normalizeFigmaSliceDecision({
                 action: normalizeImportAction(node.action),
-                kind: node.kind,
+                kind: isNodeOverrideKind(node.kind) ? node.kind : 'auto',
                 nineSlice: node.patchCandidate,
                 explicit: false,
             }, Boolean(node.patchCandidate)));
@@ -877,10 +878,11 @@ export async function buildAssets(
     const outputResources = existsSync(outputPath) ? new LocalResourceLibrary(outputPath) : null;
     await outputResources?.initialize();
     const assets = new Map<string, SpriteAssetSpec>();
+    const imageName = (node: FigmaNode) => imageResourceName(node, session.components);
     // The project contract is same name = same resource. Share across render,
     // IMAGE and gradient paths before downloading or comparing any pixels.
     const sharedAssets = new Map<string, SpriteAssetSpec>();
-    const resourceKey = (node: FigmaNode) => writer.buildUrl(node.name, '', 'png', importSettings.scale)
+    const resourceKey = (node: FigmaNode) => writer.buildUrl(imageName(node), '', 'png', importSettings.scale)
         .normalize('NFKC').toLocaleLowerCase('en-US');
     const warnings = new Set<string>();
     const note = (action: NonNullable<ImportReview['decisions']>[number]['action'], name: string, reason: string, url?: string) =>
@@ -900,21 +902,22 @@ export async function buildAssets(
         }
         return { leaf, innerOpacity };
     };
-    const findOutput = async (name: string) => {
+    const findOutput = async (node: FigmaNode) => {
         if (!importSettings.refreshAssets && outputResources) {
-            const match = await outputResources.find(name, 'png');
+            const match = await outputResources.find(imageName(node), 'png');
             if (match) return { ...match, source: 'existing' as const };
         }
         return null;
     };
-    const findLocal = async (name: string, includeOutput = true) => {
+    const findLocal = async (node: FigmaNode, includeOutput = true) => {
+        const name = imageName(node);
         for (const library of localResources) {
             const match = await library.find(name, 'png');
             // Directory order, extension preference and root-before-subfolder
             // ordering are the existing user-declared name mapping contract.
             if (match) return { ...match, source: 'local' as const };
         }
-        return includeOutput ? findOutput(name) : null;
+        return includeOutput ? findOutput(node) : null;
     };
     const prepareMask = async (node: FigmaNode): Promise<void> => {
         const decision = decisionForNode(node, decisions);
@@ -926,7 +929,7 @@ export async function buildAssets(
             let reason = analysis.reason;
             if (analysis.candidate) {
                 const { mask, tint } = analysis.candidate;
-                const match = await findLocal(mask.name);
+                const match = await findLocal(mask);
                 const localUrl = match ? assetDatabaseUrl(match.path) : null;
                 const asset = localUrl ? await writer.existing(localUrl)
                     : await writer.existingForSource(nodeSourceKey(mask), { tiled: false });
@@ -978,7 +981,7 @@ export async function buildAssets(
             // A local parent resource cannot represent independently inactive
             // descendants. Keep the hierarchy whenever such a boundary exists.
             && !hasHiddenDescendant(node)) {
-            const localMatch = await findLocal(node.name, false);
+            const localMatch = await findLocal(node, false);
             if (localMatch) {
                 decisions.set(node.id, { ...decision, action: 'render', nineSlice: false });
                 return;
@@ -1078,7 +1081,7 @@ export async function buildAssets(
                 renderScale: renderScale(source),
             });
             const assetKey = tiledRasterKey(sourceKey, requestedScale(source));
-            const key = writer.buildTiledUrl(node.name, assetKey, 'png')
+            const key = writer.buildTiledUrl(imageName(node), assetKey, 'png')
                 .normalize('NFKC')
                 .toLocaleLowerCase('en-US');
             const group = groups.get(key) ?? { node, nodes: [], source, sourceKey, assetKey };
@@ -1106,7 +1109,7 @@ export async function buildAssets(
             const nameKey = resourceKey(group.node);
             let local = namedLocalTiles.get(nameKey);
             if (!local) {
-                const match = await findLocal(group.node.name, false);
+                const match = await findLocal(group.node, false);
                 const localUrl = match ? assetDatabaseUrl(match.path) : null;
                 const asset = localUrl ? await writer.existing(localUrl) : null;
                 if (localUrl && !asset) throw new Error(`同名本地资源尚无可用 SpriteFrame，请先在 Cocos 中完成资源导入后重试，不会另建副本：${localUrl}`);
@@ -1239,7 +1242,7 @@ export async function buildAssets(
                 throw new Error(`平铺资源“${item.node.name}”无法按实际尺寸生成：${(error as Error).message}`);
             }
             if (raster.rounded) warnings.add(`平铺资源“${item.node.name}”的显示尺寸已取整为 ${raster.width}×${raster.height} 像素（最小 1），节点 Scale 保持 1。`);
-            const url = writer.buildTiledUrl(item.node.name, item.assetKey, 'png');
+            const url = writer.buildTiledUrl(imageName(item.node), item.assetKey, 'png');
             completeGroup(
                 item.nodes,
                 pixelSizedTileAsset(await writer.resolve(url, raster.contents, { sourceKey: groupSourceKey(item.assetKey), tiled: true })),
@@ -1258,7 +1261,7 @@ export async function buildAssets(
         const groups = new Map<string, { url: string; nodes: FigmaNode[] }>();
         for (const node of nodes) {
             const url = writer.buildUrl(
-                node.name,
+                imageName(node),
                 `${session.fileKey}:${node.id}`,
                 format,
                 importSettings.scale,
@@ -1316,7 +1319,7 @@ export async function buildAssets(
                 reuseAsset(shared, 'existing');
                 continue;
             }
-            const localMatch = analyzeMaskTint(node) && !sliceAnalysis ? null : await findLocal(node.name, false);
+            const localMatch = analyzeMaskTint(node) && !sliceAnalysis ? null : await findLocal(node, false);
             // An explicitly designated local SpriteFrame owns its pixels and
             // insets. Reuse it read-only, even when Figma defines a slice or
             // refresh is requested; source insets cannot be applied to an
@@ -1332,7 +1335,7 @@ export async function buildAssets(
             if (localUrl) {
                 throw new Error(`同名本地资源尚无可用 SpriteFrame，请先在 Cocos 中完成资源导入并设置为 SpriteFrame 后重试，不会另建副本：${localUrl}`);
             }
-            const namedOutput = !sliceAnalysis && !localMatch && !analyzeMaskTint(node) ? await findOutput(node.name) : null;
+            const namedOutput = !sliceAnalysis && !localMatch && !analyzeMaskTint(node) ? await findOutput(node) : null;
             if (namedOutput) {
                 const namedAsset = await writer.existing(assetDatabaseUrl(namedOutput.path)!);
                 if (!namedAsset) throw new Error(`同名已有资源尚无可用 SpriteFrame，不会另建副本：${namedOutput.path}`);
@@ -1483,7 +1486,7 @@ export async function buildAssets(
                 continue;
             }
             const { leaf } = imageDetails(group.node);
-            const match = await findLocal(group.node.name, false);
+            const match = await findLocal(group.node, false);
             const localUrl = match ? assetDatabaseUrl(match.path) : null;
             if (localUrl) {
                 const localAsset = await writer.existing(localUrl);
@@ -1491,7 +1494,7 @@ export async function buildAssets(
                 completeImages(group.nodes, localAsset, match!.source);
                 continue;
             }
-            const namedOutput = !match ? await findOutput(group.node.name) : null;
+            const namedOutput = !match ? await findOutput(group.node) : null;
             const existing = namedOutput ? await writer.existing(assetDatabaseUrl(namedOutput.path)!) : null;
             if (existing) {
                 completeImages(group.nodes, existing, 'existing');
@@ -1548,7 +1551,7 @@ export async function buildAssets(
                 frame.width, frame.height, importSettings.scale);
             if (activeController?.signal.aborted) throw new CancelledError();
             const url = writer.buildUrl(
-                group.node.name,
+                imageName(group.node),
                 `${session.fileKey}:image-ref:${group.imageRef}`,
                 'png',
                 importSettings.scale,
@@ -1571,7 +1574,7 @@ export async function buildAssets(
             completeAsset(node, shared, 'existing');
             continue;
         }
-        const named = await findLocal(node.name, false);
+        const named = await findLocal(node, false);
         const namedUrl = named ? assetDatabaseUrl(named.path) : null;
         if (namedUrl) {
             const existing = await writer.existing(namedUrl);
@@ -1580,7 +1583,7 @@ export async function buildAssets(
             completeAsset(node, existing, named!.source);
             continue;
         }
-        const namedOutput = !named ? await findOutput(node.name) : null;
+        const namedOutput = !named ? await findOutput(node) : null;
         if (namedOutput) {
             const existing = await writer.existing(assetDatabaseUrl(namedOutput.path)!);
             if (!existing) throw new Error(`同名已有资源尚无可用 SpriteFrame，不会另建副本：${namedOutput.path}`);
@@ -1601,7 +1604,7 @@ export async function buildAssets(
             : null;
         if (png) {
             const url = writer.buildUrl(
-                node.name,
+                imageName(node),
                 `${session.fileKey}:${node.id}:gradient`,
                 'png',
                 importSettings.scale,
@@ -1748,7 +1751,7 @@ export function makeSpec(
         characters: textSource.characters,
         textStyle: textSource.style,
         layout: {
-            mode: effectiveKind === 'layout' || effectiveKind === 'scrollView'
+            mode: effectiveKind === 'layout'
                 ? inferredLayoutMode(node)
                 : undefined,
             sourceMode: node.layoutMode,
@@ -1764,7 +1767,6 @@ export function makeSpec(
             paddingTop: node.paddingTop,
             paddingBottom: node.paddingBottom,
         },
-        overflowDirection: node.overflowDirection,
         constraints: node.constraints,
         relativeTransform: node.relativeTransform,
         sprite: spriteAsset,

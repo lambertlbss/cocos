@@ -13,7 +13,7 @@ test('frame sessions retain component origins and detached mother geometry witho
     const document = parseDocument({ components: { mother: { key: 'published-key', remote: false } },
         document: { children: [{ id: 'page', type: 'CANVAS', children: [
             rawFrame('frame', 'Screen', [{ id: 'instance', type: 'INSTANCE', componentId: 'mother' }]),
-            { id: 'mother', type: 'COMPONENT', size: { x: 100, y: 40 },
+            { id: 'mother', type: 'COMPONENT', name: 'ShopIcon', size: { x: 100, y: 40 },
                 relativeTransform: [[1, 0, 30], [0, 1, 40]],
                 children: [{ id: 'not-imported', type: 'TEXT', characters: 'Source only' }] },
         ] }] } }, source, 'FileKey123456');
@@ -22,6 +22,7 @@ test('frame sessions retain component origins and detached mother geometry witho
     assert.deepEqual([...frame.nodeById.keys()], ['frame', 'instance']);
     assert.deepEqual(frame.roots.map((node) => node.id), ['frame']);
     assert.deepEqual(frame.components, document.components);
+    assert.equal(frame.components.mother.name, 'ShopIcon');
     assert.notEqual(frame.components, document.components);
     assert.deepEqual(frame.componentNodes.get('mother').size, { width: 100, height: 40 });
     assert.equal('children' in frame.componentNodes.get('mother'), false);

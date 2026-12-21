@@ -55,5 +55,6 @@ export function kindForImportAction(
     if (nineSlice || normalizeImportAction(value) === 'render') {
         return kind === 'button' ? 'button' : 'sprite';
     }
-    return kind;
+    // A stale scene payload may still contain the retired scrollView kind.
+    return isNodeOverrideKind(kind) ? kind : 'node';
 }

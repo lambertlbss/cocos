@@ -1,20 +1,15 @@
 import type { SceneNodeSpec } from './types';
 
-export type MaskTarget = 'node' | 'scroll-view' | 'tiled-helper';
+export type MaskTarget = 'node' | 'tiled-helper';
 export interface MaskDecision {
     shouldMask: boolean;
     reason: string;
-    maskType: 'rectangle' | 'ellipse' | null;
+    maskType: 'ellipse' | null;
 }
 
-/** A helper viewport is distinct from the imported source node (including roots). */
+/** Only the helper for an elliptical TILED image needs a runtime mask. */
 export function shouldGenerateMask(spec: SceneNodeSpec, target: MaskTarget = 'node'): MaskDecision {
     const skip = (reason: string): MaskDecision => ({ shouldMask: false, reason, maskType: null });
-    if (target === 'scroll-view') {
-        return spec.action === 'generate' && spec.kind === 'scrollView'
-            ? { shouldMask: true, reason: 'scroll-view-viewport', maskType: 'rectangle' }
-            : skip('not-generated-scroll-view');
-    }
     if (target === 'tiled-helper') {
         return (spec.action === 'generate' || spec.action === 'render')
             && Boolean(spec.sprite?.tiled) && spec.figmaType === 'ELLIPSE'
@@ -24,18 +19,14 @@ export function shouldGenerateMask(spec: SceneNodeSpec, target: MaskTarget = 'no
     if (spec.isRoot) return skip('import-root');
     if (spec.action !== 'generate') return skip('not-generated-container');
     if (spec.sprite) return skip('rasterized-node');
-    if (spec.kind === 'scrollView') return skip('delegated-to-scroll-view');
     if (spec.kind === 'label' || spec.kind === 'richText'
         || ['TEXT', 'VECTOR', 'BOOLEAN_OPERATION', 'STAR', 'LINE', 'REGULAR_POLYGON'].includes(spec.figmaType)) {
         return skip('not-container');
     }
     if (!spec.clipsContent) return skip('clip-content-disabled');
     if (!spec.children.length) return skip('no-children');
-    return {
-        shouldMask: true,
-        reason: 'explicit-clip-content',
-        maskType: spec.figmaType === 'ELLIPSE' ? 'ellipse' : 'rectangle',
-    };
+    // Figma clip content never creates a runtime mask on the imported container.
+    return skip('container-clipping-disabled');
 }
 
 /** Cocos 3.8.x invokes Mask.onLoad only after activation in the scene hierarchy. */

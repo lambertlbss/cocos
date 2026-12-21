@@ -3,7 +3,7 @@ import { COMMON_LIST_PREFABS } from '../../source/common-list';
 import { IMPORT_ACTIONS, NODE_OVERRIDE_KINDS } from '../../source/import-actions';
 
 export const ImportActionSchema = z.enum(IMPORT_ACTIONS);
-export const NodeKindSchema = z.enum([...NODE_OVERRIDE_KINDS, 'scrollView']);
+export const NodeKindSchema = z.enum(NODE_OVERRIDE_KINDS);
 
 export const CommonListPrefabSchema = z.enum(COMMON_LIST_PREFABS.map((prefab) => prefab.url) as [string, ...string[]])
     .describe('CommonList 目录中的精确 Prefab URL。仅 generate+commonList 启用引用，其他导入方式保留选择。');
@@ -65,7 +65,7 @@ export const ListNodesInputSchema = z.object({
     types: z.array(z.string().trim().min(1).max(64)).max(100).optional()
         .describe('可选 Figma 节点类型过滤。'),
     actions: z.array(ImportActionSchema).max(IMPORT_ACTIONS.length).optional(),
-    kinds: z.array(NodeKindSchema).max(9).optional(),
+    kinds: z.array(NodeKindSchema).max(NODE_OVERRIDE_KINDS.length).optional(),
     warningOnly: z.boolean().default(false),
     depth: z.number().int().min(0).max(32).default(8),
     limit: z.number().int().min(1).max(200).default(50),

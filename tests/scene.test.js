@@ -964,6 +964,35 @@ global.Editor = {
 
 const { methods } = require('../dist/scene');
 
+function markLegacyHelper(helper, owner, prefabSync) {
+    const { root, asset, fileId } = owner._prefab;
+    helper._prefab = { root, asset, fileId: `legacy-${fileId}-${helper.name}` };
+    prefabSync.managedHelperFileIds.push(helper._prefab.fileId);
+}
+
+// Reconstruct the former view/content hierarchy after the first import has assigned node IDs.
+function seedLegacyScroll(node, prefabSync) {
+    const view = new FakeNode('view');
+    const content = new FakeNode('content');
+    for (const child of [...node.children]) content.addChild(child);
+    node.addChild(view);
+    view.addChild(content);
+    view.addComponent(UITransform);
+    content.addComponent(UITransform);
+    const scroll = node.addComponent(ScrollView);
+    scroll.content = content;
+    for (const helper of [view, content]) markLegacyHelper(helper, node, prefabSync);
+    view.addComponent(Graphics);
+    view.addComponent(Mask);
+    content.addComponent(Layout);
+    for (const component of [scroll, ...view.components, ...content.components]) {
+        const fileId = `legacy-${component.node._prefab.fileId}-${component.constructor.name}`;
+        component.__prefab = { fileId };
+        prefabSync.managedComponentFileIds.push(fileId);
+    }
+    return { view, content, scroll };
+}
+
 function maskPrefabFixture() {
     const environment = fakeCocos();
     const context = {
@@ -991,39 +1020,50 @@ function maskPrefabFixture() {
             nextContext = { ...context, ...result.prefabSync, existingNodeFileIds: result.prefabSync.nodeFileIds };
             return result;
         },
+        // Simulate a saved 1.0.82 Prefab, including its previous component ownership records.
+        addLegacyRenderer(node, clipped) {
+            const components = [node.addComponent(Graphics)];
+            if (clipped) components.push(node.addComponent(Mask));
+            const ids = components.map((component) => {
+                const fileId = `legacy-${node._prefab.fileId}-${component.constructor.name}`;
+                component.__prefab = { fileId };
+                return fileId;
+            });
+            nextContext.managedComponentFileIds = [...nextContext.managedComponentFileIds, ...ids];
+            return ids;
+        },
     };
 }
 
-test('Prefab Mask ownership remains stable across repeat, cancel and re-enable clipping', async () => {
+test('Prefab reimport removes legacy container renderers and keeps children, node IDs and manual scripts', async () => {
     const fixture = maskPrefabFixture();
+    fixture.spec.fills = [{ type: 'SOLID', color: { r: 1, g: 1, b: 1 } }];
     const first = await fixture.import();
     const root = fixture.environment.canvas;
     const clip = root.getChildByName('Clip');
-    const oldMask = clip.getComponent(Mask);
-    const oldGraphics = clip.getComponent(Graphics);
-    assert.equal(root.getComponent(Mask), null);
-    assert.equal(oldMask.type, Mask.Type.GRAPHICS_RECT);
-    assert.ok(first.prefabSync.managedComponentFileIds.includes(oldMask.__prefab.fileId));
+    const leaf = clip.getChildByName('Leaf');
+    assert.ok(leaf);
+    const legacyIds = [
+        ...fixture.addLegacyRenderer(root, false),
+        ...fixture.addLegacyRenderer(clip, true),
+    ];
     class ManualScript extends Component {}
     const manual = clip.addComponent(ManualScript);
     manual.__prefab = { fileId: 'manual-script' };
-    await fixture.import();
-    assert.equal(clip.getComponent(Mask), oldMask);
-    assert.equal(clip.components.filter((item) => item instanceof Mask).length, 1);
-    assert.equal(clip.getComponent(Graphics), oldGraphics);
-    assert.equal(oldGraphics.lastShape, 'rectangle');
-    fixture.spec.children[0].clipsContent = false;
-    const removed = await fixture.import();
-    assert.equal(clip.getComponent(Mask), null);
-    assert.equal(clip.getComponent(Graphics), null);
-    assert.equal(removed.prefabSync.managedComponentFileIds.includes(oldMask.__prefab.fileId), false);
-    assert.equal(removed.prefabSync.managedComponentFileIds.includes(oldGraphics.__prefab.fileId), false);
-    await fixture.import();
-    fixture.spec.children[0].clipsContent = true;
-    await fixture.import();
-    assert.equal(clip.components.filter((item) => item instanceof Mask).length, 1);
-    assert.equal(clip.components.filter((item) => item instanceof Graphics).length, 1);
-    assert.equal(clip.getComponent(ManualScript), manual);
+    for (const clipsContent of [true, false, true]) {
+        fixture.spec.children[0].clipsContent = clipsContent;
+        const { prefabSync } = await fixture.import();
+        assert.deepEqual(prefabSync.nodeFileIds, first.prefabSync.nodeFileIds);
+        assert.equal(root.getChildByName('Clip'), clip);
+        assert.equal(clip.getChildByName('Leaf'), leaf);
+        for (const node of [root, clip]) {
+            assert.equal(node.getComponent(Mask), null);
+            assert.equal(node.getComponent(Graphics), null);
+        }
+        for (const id of legacyIds) assert.equal(prefabSync.managedComponentFileIds.includes(id), false);
+        assert.equal(prefabSync.managedComponentFileIds.includes('manual-script'), false);
+        assert.equal(clip.getComponent(ManualScript), manual);
+    }
 });
 
 for (const replacedType of [Mask, Graphics]) {
@@ -1031,6 +1071,7 @@ for (const replacedType of [Mask, Graphics]) {
         const fixture = maskPrefabFixture();
         await fixture.import();
         const clip = fixture.environment.canvas.getChildByName('Clip');
+        fixture.addLegacyRenderer(clip, true);
         const previous = clip.getComponent(replacedType);
         clip.removeComponent(previous);
         const manual = clip.addComponent(replacedType);
@@ -1041,41 +1082,40 @@ for (const replacedType of [Mask, Graphics]) {
     });
 }
 
-for (const figmaType of ['FRAME', 'ELLIPSE']) {
-    test(`hidden ${figmaType} Mask can activate later and reimport without orphan Graphics`, async () => {
+for (const figmaType of ['FRAME', 'GROUP', 'COMPONENT', 'INSTANCE']) {
+    test(`hidden ${figmaType} containers remain free of Mask and Graphics when activated`, async () => {
         const fixture = maskPrefabFixture();
-        fixture.spec.visible = false; // active child, inactive ancestor
+        fixture.spec.visible = false;
         fixture.spec.children[0].figmaType = figmaType;
-        const result = await fixture.import();
-        const clip = fixture.environment.canvas.getChildByName('Clip');
-        const mask = clip.getComponent(Mask);
-        const graphics = clip.getComponent(Graphics);
-        assert.equal(mask.subComp, null);
-        assert.equal(mask.type, figmaType === 'ELLIPSE' ? 1 : 0);
-        assert.equal(fixture.environment.canvas.active, false);
-        assert.ok(result.prefabSync.managedComponentFileIds.includes(graphics.__prefab.fileId));
-        fixture.environment.canvas.active = true;
-        mask.onLoad(); // model the engine's normal later activation
-        assert.equal(mask.subComp, graphics);
-        assert.equal(graphics.stencilStage, 1);
+        fixture.spec.children[0].fills = [{ type: 'SOLID', color: { r: 1, g: 0, b: 0 } }];
         await fixture.import();
-        assert.equal(clip.getComponent(Graphics), graphics);
+        const clip = fixture.environment.canvas.getChildByName('Clip');
+        assert.equal(fixture.environment.canvas.active, false);
+        assert.equal(clip.getComponent(Mask), null);
+        assert.equal(clip.getComponent(Graphics), null);
+        fixture.spec.visible = true;
+        await fixture.import();
+        assert.equal(fixture.environment.canvas.active, true);
+        assert.equal(fixture.environment.canvas.getChildByName('Clip'), clip);
+        assert.equal(clip.getComponent(Mask), null);
+        assert.equal(clip.getComponent(Graphics), null);
     });
 }
 
-test('hidden root ScrollView keeps only its child viewport rectangular Mask', async () => {
+test('hidden roots with stale ScrollView requests never create a viewport or clipping components', async () => {
     const fixture = maskPrefabFixture();
     fixture.spec.kind = 'scrollView';
-    fixture.spec.visible = false;
-    await fixture.import();
     const root = fixture.environment.canvas;
-    const mask = root.getChildByName('view').getComponent(Mask);
-    assert.equal(root.getComponent(Mask), null);
-    assert.equal(mask.type, 0);
-    assert.equal(mask.inverted, false);
-    assert.equal(mask.subComp, null);
-    await fixture.import();
-    assert.equal(root.getChildByName('view').getComponent(Mask), mask);
+    for (const visible of [false, true]) {
+        fixture.spec.visible = visible;
+        const { prefabSync } = await fixture.import();
+        assert.equal(root.active, visible);
+        assert.equal(root.getComponent(ScrollView), null);
+        assert.equal(root.getComponent(Mask), null);
+        assert.equal(root.getComponent(Graphics), null);
+        assert.deepEqual(root.children.map((child) => child.name), ['Clip']);
+        assert.deepEqual(prefabSync.managedHelperFileIds, []);
+    }
 });
 
 test('hidden tiled ellipse uses only the helper Mask and retains owned Graphics', async () => {
@@ -1098,32 +1138,34 @@ test('hidden tiled ellipse uses only the helper Mask and retains owned Graphics'
     assert.equal(helper.components.filter((item) => item instanceof Graphics).length, 1);
 });
 
-test('scene-only updates refuse an unowned manual Mask before changing the node', async () => {
-    const spec = makeSpec({ figmaId: 'manual-mask-root', name: 'ManualMaskRoot', isRoot: true });
-    const environment = await importWithFakeCocos(spec);
-    const node = environment.canvas.getChildByName('ManualMaskRoot');
-    const manualMask = node.addComponent(Mask);
-    const manualGraphics = node.getComponent(Graphics);
-    const originalLoad = Module._load;
-    Module._load = function load(request, parent, isMain) {
-        return request === 'cc' ? environment.cc : originalLoad.call(this, request, parent, isMain);
-    };
-    try {
-        await assert.rejects(methods.importDocument({
-            packageName: 'figma-importer-cocos', fileKey: 'file-key', rootName: 'Test',
-            rootFrame: spec.frame, scale: 1, updateExisting: true,
-            existingMap: environment.result.nodeMap,
-            roots: [{ ...spec, name: 'ShouldNotRename' }],
-        }), /缺少导入器归属记录/);
-        assert.equal(node.name, 'ManualMaskRoot');
-        assert.equal(node.getComponent(Mask), manualMask);
-        assert.equal(node.getComponent(Graphics), manualGraphics);
-    } finally {
-        Module._load = originalLoad;
-    }
-});
+for (const manualType of [Mask, Graphics, ScrollView]) {
+    test(`scene-only updates refuse an unowned manual ${manualType.name} before changing the node`, async () => {
+        const spec = makeSpec({ figmaId: 'manual-mask-root', name: 'ManualMaskRoot', isRoot: true });
+        const environment = await importWithFakeCocos(spec);
+        const node = environment.canvas.getChildByName('ManualMaskRoot');
+        const manual = node.addComponent(manualType);
+        const manualGraphics = node.getComponent(Graphics);
+        const originalLoad = Module._load;
+        Module._load = function load(request, parent, isMain) {
+            return request === 'cc' ? environment.cc : originalLoad.call(this, request, parent, isMain);
+        };
+        try {
+            await assert.rejects(methods.importDocument({
+                packageName: 'figma-importer-cocos', fileKey: 'file-key', rootName: 'Test',
+                rootFrame: spec.frame, scale: 1, updateExisting: true,
+                existingMap: environment.result.nodeMap,
+                roots: [{ ...spec, name: 'ShouldNotRename' }],
+            }), /缺少导入器归属记录/);
+            assert.equal(node.name, 'ManualMaskRoot');
+            assert.equal(node.getComponent(manualType), manual);
+            assert.equal(node.getComponent(Graphics), manualGraphics);
+        } finally {
+            Module._load = originalLoad;
+        }
+    });
+}
 
-test('Mask decision logs distinguish root exclusion and helper viewport creation', async () => {
+test('Mask decision logs keep root exclusion and omit the retired viewport', async () => {
     const fixture = maskPrefabFixture();
     fixture.spec.kind = 'scrollView';
     const events = [];
@@ -1138,8 +1180,9 @@ test('Mask decision logs distinguish root exclusion and helper viewport creation
     }
     assert.ok(events.some((event) => event.figmaId === 'mask-root' && event.target === 'node'
         && !event.shouldMask && event.reason === 'import-root'));
-    assert.ok(events.some((event) => event.figmaId === 'mask-root' && event.target === 'scroll-view'
-        && event.shouldMask && event.maskType === 'rectangle'));
+    assert.ok(events.some((event) => event.figmaId === 'clip' && event.target === 'node'
+        && !event.shouldMask && event.reason === 'container-clipping-disabled'));
+    assert.equal(events.some((event) => event.target === 'scroll-view'), false);
 });
 
 async function importWithFakeCocos(spec, scale = 1, reviewId) {
@@ -1248,18 +1291,24 @@ test('rounds imported frame sizes after scaling without rounding node positions 
         const child = environment.canvas.children[0].children[0];
         const transform = child.getComponent(UITransform);
         assert.deepEqual(transform.contentSize, { width: 25.15, height: 13.21 }, kind);
-        assert.ok(Math.abs(child.position.x - (-99.768625)) < 1e-9, kind);
-        assert.ok(Math.abs(child.position.y - 48.7965) < 1e-9, kind);
+        // The frame center keeps full precision even when its anchor is on a rounded edge.
+        if (kind === 'node') {
+            assert.deepEqual(transform.anchorPoint, { x: 0.5, y: 0.5 });
+            assert.ok(Math.abs(child.position.x - (-99.768625)) < 1e-9, kind);
+            assert.ok(Math.abs(child.position.y - 48.7965) < 1e-9, kind);
+        } else {
+            assertTextPlacement(child, 'LEFT', kind === 'label' ? 'CENTER' : 'TOP', { x: -99.768625, y: 48.7965 }, kind);
+        }
         const text = child.getComponent(Label) ?? child.getComponent(RichText);
         if (text) {
             assert.equal(text.fontSize, 17.89, kind);
-            assert.equal(text.lineHeight, 23.4, kind);
+            assert.equal(text.lineHeight, 26.835, kind);
         }
         if (kind === 'label') {
             text.updateRenderData();
             assert.equal(text.overflow, Label.Overflow.NONE);
-            assert.ok(Math.abs(transform.height - 29.484) < 1e-9);
-            assert.notEqual(transform.height, 29.48, 'runtime Label auto-size must not be locked or rounded');
+            assert.ok(Math.abs(transform.height - 33.8121) < 1e-9);
+            assert.notEqual(transform.height, 33.81, 'runtime Label auto-size must not be locked or rounded');
         }
     }
 });
@@ -1354,6 +1403,30 @@ test('does not build descendants carried by a terminal transform SceneSpec', asy
     assert.equal(environment.result.nodeMap[childId], undefined);
 });
 
+test('transform-only updates keep the live text anchor and place the new frame at its design center', async () => {
+    for (const kind of ['label', 'richText']) {
+        const f = nestedPrefabFixture();
+        const text = makeSpec({
+            figmaId: 'caption', figmaType: 'TEXT', kind, characters: '100',
+            frame: { x: 10, y: 8, width: 30, height: 12 },
+            textStyle: { textAutoResize: 'HEIGHT', textAlignHorizontal: 'RIGHT', textAlignVertical: 'BOTTOM' },
+        });
+        text.parentFrame = { x: 0, y: 0, width: 100, height: 80 };
+        await f.import([text]);
+        const imported = f.root.children[0];
+        assertTextPlacement(imported, 'RIGHT', 'BOTTOM', { x: -25, y: 26 });
+        const updated = {
+            ...text, action: 'transform', frame: { x: 14, y: 16, width: 36, height: 16 },
+            textStyle: { textAlignHorizontal: 'LEFT', textAlignVertical: 'TOP' },
+        };
+        await f.import([updated]);
+        assert.equal(f.root.children[0], imported);
+        assertTextPlacement(imported, 'RIGHT', 'BOTTOM', { x: -18, y: 16 });
+        const fresh = await importWithFakeCocos(updated);
+        assert.deepEqual(fresh.canvas.children[0].getComponent(UITransform).anchorPoint, { x: 0.5, y: 0.5 });
+    }
+});
+
 test('empty imports only the named frame and its geometry for text, vector and visual containers', async () => {
     for (const figmaType of ['TEXT', 'VECTOR', 'FRAME']) {
         const child = makeSpec({
@@ -1426,7 +1499,7 @@ test('Prefab empty removes ScrollView helpers and deferred components, keeping o
         children: [makeSpec({ figmaId: 'old-child' })] });
     const initial = await f.import([source]);
     const slot = f.root.children[0];
-    const oldView = slot.getChildByName('view');
+    const { view: oldView } = seedLegacyScroll(slot, initial.prefabSync);
     const frame = slot.getComponent(UITransform);
     assert.ok(slot.getComponent(UIOpacity));
     assert.ok(initial.prefabSync.managedHelperFileIds.length);
@@ -1451,7 +1524,9 @@ test('Prefab empty removes ScrollView helpers and deferred components, keeping o
     const restored = await f.import([source]);
     assert.ok(restored.nodeMap['old-child']);
     assert.equal(f.root.children[0], slot);
-    assert.ok(slot.getComponent(ScrollView));
+    assert.equal(slot.getComponent(ScrollView), null);
+    assert.equal(slot.getChildByName('view'), null);
+    assert.equal(slot.children[0].uuid, restored.nodeMap['old-child']);
 });
 
 test('repeatedly switching a referenced Prefab or public List to empty and back keeps exactly one slot', async () => {
@@ -1541,142 +1616,47 @@ test('keeps a structural container as UITransform only', async () => {
     assert.equal(imported.components.length, 1);
 });
 
-test('removes Graphics when an existing visual node becomes a structural container', async () => {
-    const environment = fakeCocos();
-    const originalLoad = Module._load;
-    Module._load = function load(request, parent, isMain) {
-        if (request === 'cc') {
-            return environment.cc;
-        }
-        return originalLoad.call(this, request, parent, isMain);
-    };
-    try {
-        const visual = makeSpec({
-            fills: [{ type: 'SOLID', color: { r: 1, g: 0, b: 0 } }],
-        });
-        const first = await methods.importDocument({
-            packageName: 'figma-importer-cocos',
-            fileKey: 'file-key',
-            rootName: 'Test',
-            rootFrame: visual.frame,
-            scale: 1,
-            updateExisting: false,
-            existingMap: {},
-            centerInCanvas: true,
-            roots: [visual],
-        });
+test('ordinary containers ignore solid fills and strokes without generating a renderer', async () => {
+    const paint = { type: 'SOLID', visible: true, color: { r: 1, g: 0, b: 0, a: 1 } };
+    for (const overrides of [
+        { fills: [paint] },
+        { strokes: [paint], strokeWeight: 2 },
+        { fills: [paint], strokes: [paint], strokeWeight: 1, opacity: 0.5 },
+        { fills: [{ ...paint, opacity: 0 }] },
+        { fills: [{ ...paint, visible: false }] },
+        { strokes: [paint], strokeWeight: 0 },
+        {},
+    ]) {
+        const environment = await importWithFakeCocos(makeSpec(overrides));
         const imported = environment.canvas.children[0];
-        assert.ok(imported.getComponent(Graphics));
-
-        const structural = makeSpec();
-        await methods.importDocument({
-            packageName: 'figma-importer-cocos',
-            fileKey: 'file-key',
-            rootName: 'Test',
-            rootFrame: structural.frame,
-            scale: 1,
-            updateExisting: true,
-            existingMap: first.nodeMap,
-            centerInCanvas: true,
-            roots: [structural],
-        });
-
-        assert.equal(imported.getComponent(Graphics), null);
         assert.ok(imported.getComponent(UITransform));
-        assert.equal(imported.components.length, 1);
-    } finally {
-        Module._load = originalLoad;
+        assert.equal(imported.getComponent(Graphics), null);
+        assert.equal(imported.getComponent(Mask), null);
+        assert.equal(imported.getComponent(Sprite), null);
+        if (overrides.opacity) assert.ok(imported.getComponent(UIOpacity));
     }
 });
 
-test('adds Graphics only for a visible solid fill or a valid solid stroke', async () => {
-    const cases = [
-        {
-            name: 'visible solid fill',
-            overrides: {
-                fills: [{ type: 'SOLID', visible: true, color: { r: 1, g: 0, b: 0 } }],
-            },
-            expected: true,
-        },
-        {
-            name: 'visible solid stroke',
-            overrides: {
-                strokes: [{ type: 'SOLID', visible: true, color: { r: 0, g: 0, b: 0 } }],
-                strokeWeight: 2,
-            },
-            expected: true,
-        },
-        {
-            name: 'hidden fill',
-            overrides: {
-                fills: [{ type: 'SOLID', visible: false, color: { r: 1, g: 0, b: 0 } }],
-            },
-            expected: false,
-        },
-        {
-            name: 'transparent fill',
-            overrides: {
-                fills: [{ type: 'SOLID', opacity: 0, color: { r: 1, g: 0, b: 0 } }],
-            },
-            expected: false,
-        },
-        {
-            name: 'transparent fill color',
-            overrides: {
-                fills: [{ type: 'SOLID', color: { r: 1, g: 0, b: 0, a: 0 } }],
-            },
-            expected: false,
-        },
-        {
-            name: 'non-solid fill',
-            overrides: {
-                fills: [{ type: 'GRADIENT_LINEAR', visible: true }],
-            },
-            expected: false,
-        },
-        {
-            name: 'zero-width stroke',
-            overrides: {
-                strokes: [{ type: 'SOLID', visible: true, color: { r: 0, g: 0, b: 0 } }],
-                strokeWeight: 0,
-            },
-            expected: false,
-        },
-        {
-            name: 'stroke without color',
-            overrides: {
-                strokes: [{ type: 'SOLID', visible: true }],
-                strokeWeight: 2,
-            },
-            expected: false,
-        },
-    ];
-
-    for (const [index, entry] of cases.entries()) {
-        const environment = await importWithFakeCocos(makeSpec({
-            figmaId: `graphics-case-${index}`,
-            name: entry.name,
-            ...entry.overrides,
-        }));
-        const imported = environment.canvas.children[0];
-        assert.equal(Boolean(imported.getComponent(Graphics)), entry.expected, entry.name);
-    }
-});
-
-test('keeps Graphics when a structural container needs Mask clipping', async () => {
-    const root = makeSpec({
-        clipsContent: true,
-        children: [makeSpec({ figmaId: 'mask-child' })],
+test('clipped buttons preserve interaction and child geometry without a container mask', async () => {
+    const button = makeSpec({
+        name: 'btn_shop', kind: 'button', figmaType: 'INSTANCE', clipsContent: true,
+        fills: [{ type: 'SOLID', color: { r: 1, g: 0, b: 0 } }],
+        strokes: [{ type: 'SOLID', color: { r: 0, g: 0, b: 0 } }], strokeWeight: 2,
+        children: [makeSpec({ figmaId: 'outside', name: 'Badge',
+            frame: { x: 110, y: 10, width: 40, height: 20 } })],
     });
-    root.children[0].parentFrame = root.frame;
-    const environment = await importWithFakeCocos(root);
+    button.children[0].parentFrame = button.frame;
+    const environment = await importWithFakeCocos(button);
     const imported = environment.canvas.children[0];
-
-    assert.ok(imported.getComponent(Mask));
-    assert.ok(imported.getComponent(Graphics));
+    assert.equal(imported.getComponent(Mask), null);
+    assert.equal(imported.getComponent(Graphics), null);
+    assert.equal(imported.getComponent(Button).target, imported);
+    const badge = imported.getChildByName('Badge');
+    assert.equal(badge.position.x, 80);
+    assert.equal(badge.position.y, 20);
 });
 
-test('does not clip the imported root but preserves nested container clipping', async () => {
+test('neither the imported root nor nested containers clip their children', async () => {
     const child = makeSpec({
         figmaId: 'root-mask:child',
         name: 'ClippedChild',
@@ -1687,6 +1667,7 @@ test('does not clip the imported root but preserves nested container clipping', 
         figmaId: 'root-mask:root',
         isRoot: true,
         clipsContent: true,
+        fills: [{ type: 'SOLID', color: { r: 1, g: 0, b: 0 } }],
         children: [child],
     });
     child.parentFrame = root.frame;
@@ -1695,8 +1676,9 @@ test('does not clip the imported root but preserves nested container clipping', 
     const imported = environment.canvas.children[0];
     assert.equal(imported.getComponent(Mask), null);
     assert.equal(imported.getComponent(Graphics), null);
-    assert.ok(imported.children[0].getComponent(Mask));
-    assert.ok(imported.children[0].getComponent(Graphics));
+    assert.equal(imported.children[0].getComponent(Mask), null);
+    assert.equal(imported.children[0].getComponent(Graphics), null);
+    assert.equal(imported.children[0].children.length, 1);
 });
 
 test('does not auto-create Widget for Figma constraints', async () => {
@@ -1781,23 +1763,19 @@ for (const kind of ['label', 'richText']) {
     }
 }
 
-for (const kind of ['label', 'node']) {
-    test(`${kind} rounds stroke width after scaling to two decimals and preserves minimums`, async () => {
-        for (const [weight, scale, expected] of [[2.344, 1, 2.34], [2.345, 1, 2.35],
-            [1.234, 2, 2.47], [0.1, 1, kind === 'label' ? 1 : 0.5], [2, 1, 2]]) {
-            const spec = makeSpec({ name: 'StrokePrecision', kind,
-                figmaType: kind === 'label' ? 'TEXT' : 'RECTANGLE', characters: '描边',
-                strokes: [{ type: 'SOLID', visible: true, color: { r: 1, g: 0, b: 0, a: 1 } }],
-                strokeWeight: weight });
-            const environment = await importWithFakeCocos(spec, scale);
-            const imported = environment.canvas.children[0];
-            const component = imported.getComponent(kind === 'label' ? Label : Graphics);
-            assert.ok(component);
-            assert.equal(kind === 'label' ? component.outlineWidth : component.lineWidth, expected);
-            assert.equal(spec.strokeWeight, weight, 'do not round Figma source data');
-        }
-    });
-}
+test('Label rounds outline width after scaling to two decimals and preserves the minimum', async () => {
+    for (const [weight, scale, expected] of [[2.344, 1, 2.34], [2.345, 1, 2.35],
+        [1.234, 2, 2.47], [0.1, 1, 1], [2, 1, 2]]) {
+        const spec = makeSpec({ name: 'StrokePrecision', kind: 'label', figmaType: 'TEXT', characters: '描边',
+            strokes: [{ type: 'SOLID', visible: true, color: { r: 1, g: 0, b: 0, a: 1 } }],
+            strokeWeight: weight });
+        const environment = await importWithFakeCocos(spec, scale);
+        const imported = environment.canvas.children[0];
+        assert.equal(imported.getComponent(Label).outlineWidth, expected);
+        assert.equal(imported.getComponent(Graphics), null);
+        assert.equal(spec.strokeWeight, weight, 'do not round Figma source data');
+    }
+});
 
 test('keeps the initial Figma box without outline compensation', async () => {
     const root = makeSpec({
@@ -1840,7 +1818,7 @@ test('keeps the initial Figma box without outline compensation', async () => {
     assert.equal(label.enableWrapText, true);
     assert.equal(label.horizontalAlign, Label.HorizontalAlign.CENTER);
     assert.equal(label.verticalAlign, Label.VerticalAlign.CENTER);
-    assert.equal(label.lineHeight, 18);
+    assert.equal(label.lineHeight, 24);
     assert.deepEqual(transform.contentSize, { width: 100, height: 20 });
     assert.deepEqual(
         { x: title.position.x, y: title.position.y },
@@ -1852,7 +1830,23 @@ test('keeps the initial Figma box without outline compensation', async () => {
     assert.equal(title.position.y + transform.height / 2, 35);
 });
 
-test('maps text alignment by Label overflow while preserving Figma alignment for RichText', async () => {
+function assertTextPlacement(node, horizontal, vertical, expectedCenter, context = node.name) {
+    const { width, height, anchorPoint } = node.getComponent(UITransform);
+    assert.deepEqual(anchorPoint, {
+        x: { LEFT: 0, CENTER: 0.5, RIGHT: 1 }[horizontal],
+        y: { TOP: 1, CENTER: 0.5, BOTTOM: 0 }[vertical],
+    }, context);
+    // Recover the visible frame center from the imported transform in parent space.
+    const dx = (0.5 - anchorPoint.x) * width * node.scale.x;
+    const dy = (0.5 - anchorPoint.y) * height * node.scale.y;
+    const angle = node.euler.z * Math.PI / 180;
+    const x = node.position.x + dx * Math.cos(angle) - dy * Math.sin(angle);
+    const y = node.position.y + dx * Math.sin(angle) + dy * Math.cos(angle);
+    assert.ok(Math.abs(x - expectedCenter.x) < 1e-9, `${context}: center X ${x} != ${expectedCenter.x}`);
+    assert.ok(Math.abs(y - expectedCenter.y) < 1e-9, `${context}: center Y ${y} != ${expectedCenter.y}`);
+}
+
+test('maps alignment and anchor by Label overflow and RichText style without moving the frame', async () => {
     for (const kind of ['label', 'richText']) {
         for (const mode of ['WIDTH_AND_HEIGHT', 'HEIGHT', 'NONE', undefined]) {
             for (const horizontal of ['LEFT', 'CENTER', 'RIGHT']) {
@@ -1874,6 +1868,7 @@ test('maps text alignment by Label overflow while preserving Figma alignment for
                         const context = `${kind}, mode=${mode}, horizontal=${horizontal}, vertical=${vertical}, text=${JSON.stringify(characters)}`;
                         assert.equal(component.horizontalAlign, renderer.HorizontalAlign[horizontal], context);
                         assert.equal(component.verticalAlign, renderer.VerticalAlign[expectedVertical], context);
+                        assertTextPlacement(component.node, horizontal, expectedVertical, { x: 0, y: 0 }, context);
                     }
                 }
             }
@@ -1899,6 +1894,7 @@ test('defaults missing text alignment to left and chooses vertical default by re
                 renderer.VerticalAlign[isAutoWidthLabel ? 'CENTER' : 'TOP'],
                 context,
             );
+            assertTextPlacement(component.node, 'LEFT', isAutoWidthLabel ? 'CENTER' : 'TOP', { x: 0, y: 0 }, context);
         }
     }
 });
@@ -1948,31 +1944,75 @@ test('reapplies vertical alignment on the same Label when incremental imports sw
             assert.equal(label.enableWrapText, wraps, context);
             assert.equal(label.horizontalAlign, Label.HorizontalAlign[horizontal], context);
             assert.equal(label.verticalAlign, Label.VerticalAlign[expectedVertical], context);
+            assertTextPlacement(imported, horizontal, expectedVertical, { x: 0, y: 0 }, context);
         }
     } finally {
         Module._load = originalLoad;
     }
 });
 
-test('rounds Figma Label and RichText line heights to one decimal without import scaling', async () => {
+test('auto-width numbers grow from the selected edge or midpoint of the original scaled text frame', async () => {
+    for (const [horizontal, fixedX] of [['LEFT', -80], ['CENTER', -40], ['RIGHT', 0], ['JUSTIFIED', -80]]) {
+        const text = makeSpec({
+            figmaId: 'count', figmaType: 'TEXT', characters: '100',
+            textStyle: { textAutoResize: 'WIDTH_AND_HEIGHT', textAlignHorizontal: horizontal, textAlignVertical: 'TOP' },
+            frame: { x: 110, y: 210, width: 40, height: 12 },
+        });
+        const root = makeSpec({ frame: { x: 100, y: 200, width: 100, height: 80 }, children: [text] });
+        text.parentFrame = root.frame;
+        const { canvas } = await importWithFakeCocos(root, 2);
+        const imported = canvas.children[0].children[0];
+        const label = imported.getComponent(Label);
+        const ui = imported.getComponent(UITransform);
+        assertTextPlacement(imported, horizontal === 'JUSTIFIED' ? 'LEFT' : horizontal, 'CENTER', { x: -40, y: 48 });
+        for (const value of ['100', '999999']) {
+            label.string = value;
+            label.updateRenderData();
+            const left = imported.position.x - ui.width * ui.anchorPoint.x;
+            const alignedX = left + ui.width * (horizontal === 'RIGHT' ? 1 : horizontal === 'CENTER' ? 0.5 : 0);
+            assert.equal(alignedX, fixedX);
+            assert.equal(imported.position.y, 48);
+        }
+    }
+});
+
+test('Layout counter alignment uses the text anchor on either axis', async () => {
+    for (const mode of ['HORIZONTAL', 'VERTICAL']) {
+        const text = makeSpec({
+            figmaId: 'layout-caption', kind: 'richText', characters: 'Caption',
+            frame: { x: 20, y: 8, width: 40, height: 10 },
+            textStyle: { textAlignHorizontal: 'RIGHT', textAlignVertical: 'BOTTOM' },
+        });
+        const root = makeSpec({
+            kind: 'layout', children: [text],
+            layout: { mode, counterAlign: 'CENTER', paddingLeft: 12, paddingRight: 4, paddingTop: 6, paddingBottom: 2 },
+        });
+        text.parentFrame = root.frame;
+        const { canvas } = await importWithFakeCocos(root, 2);
+        assert.ok(canvas.children[0].getComponent(Layout));
+        assertTextPlacement(canvas.children[0].children[0], 'RIGHT', 'BOTTOM',
+            mode === 'HORIZONTAL' ? { x: -20, y: -4 } : { x: 8, y: 54 }, mode);
+    }
+});
+
+test('sets Label and RichText line height to 1.5 times the imported font size regardless of Figma line height or scale', async () => {
     for (const kind of ['label', 'richText']) {
         for (const scale of [0.5, 1, 1.5, 2]) {
-            for (const [lineHeightPx, expected] of [
-                [20.125, 20.1],
-                [20.149, 20.1],
-                [20.15, 20.2],
-                [20.25, 20.3],
-                [23.999, 24],
-                [24, 24],
+            for (const [textStyle, expectedSize, expectedHeight] of [
+                [{ fontSize: 24, lineHeightPx: 12 }, 24, 36],
+                [{ fontSize: 24, lineHeightPx: 72 }, 24, 36],
+                [{ fontSize: 17.8873233795166, lineHeightPx: 20.125 }, 17.89, 26.835],
+                [{ fontSize: 24.5 }, 24.5, 36.75],
+                [{ lineHeightPx: 30 }, 16, 24],
+                [undefined, 16, 24],
             ]) {
                 const environment = await importWithFakeCocos(makeSpec({
-                    figmaType: 'TEXT', kind, characters: '行高',
-                    textStyle: { fontSize: 17.89, lineHeightPx },
+                    figmaType: 'TEXT', kind, characters: '行高', textStyle,
                 }), scale);
                 const component = environment.canvas.children[0].getComponent(kind === 'label' ? Label : RichText);
-                const context = `${kind}: lineHeightPx=${lineHeightPx}, scale=${scale}`;
-                assert.equal(component.lineHeight, expected, context);
-                assert.equal(component.fontSize, 17.89, context);
+                const context = `${kind}: style=${JSON.stringify(textStyle)}, scale=${scale}`;
+                assert.equal(component.fontSize, expectedSize, context);
+                assert.equal(component.lineHeight, expectedHeight, context);
             }
         }
     }
@@ -2051,6 +2091,7 @@ test('maps Figma sizing modes without clipping regardless of explicit line feeds
             const label = imported.getComponent(Label);
             assert.equal(label.overflow, overflow, `${mode}: ${characters}`);
             assert.equal(label.enableWrapText, wrap);
+            assert.equal(label.lineHeight, 30);
             assert.deepEqual(imported.getComponent(UITransform).contentSize, { width: 160, height: 20 });
         }
     }
@@ -2166,8 +2207,8 @@ test('keeps a multiline Label at the Figma frame size', async () => {
     assert.equal(label.string, '第一行\n第二行');
     assert.equal(transform.width, 40);
     assert.equal(transform.height, 40);
-    assert.equal(description.position.x - transform.width / 2, -40);
-    assert.ok(Math.abs(description.position.y + transform.height / 2 - 35) < 1e-9);
+    assertTextPlacement(description, 'LEFT', 'TOP', { x: -20, y: 15 });
+    assert.deepEqual([description.position.x, description.position.y], [-40, 35]);
 });
 
 test('defaults missing wrapped Label alignment to left/top regardless of maxLines or a tall frame', async () => {
@@ -2196,9 +2237,10 @@ test('defaults missing wrapped Label alignment to left/top regardless of maxLine
 
     assert.equal(label.horizontalAlign, Label.HorizontalAlign.LEFT);
     assert.equal(label.verticalAlign, Label.VerticalAlign.TOP);
+    assertTextPlacement(title, 'LEFT', 'TOP', { x: -10, y: 15 });
     assert.deepEqual(
         { x: title.position.x, y: title.position.y },
-        { x: -10, y: 15 },
+        { x: -40, y: 35 },
     );
 });
 
@@ -2224,10 +2266,72 @@ test('keeps a rotated multiline Label at the Figma frame size and position', asy
     const transform = imported.getComponent(UITransform);
 
     assert.deepEqual(transform.contentSize, { width: 40, height: 40 });
-    assert.deepEqual(
-        { x: imported.position.x, y: imported.position.y },
-        { x: -20, y: 15 },
-    );
+    assert.equal(imported.euler.z, 90);
+    assertTextPlacement(imported, 'LEFT', 'CENTER', { x: -20, y: 15 });
+    assert.ok(Math.abs(imported.position.x + 20) < 1e-8);
+    assert.ok(Math.abs(imported.position.y + 5) < 1e-8);
+});
+
+test('centering a rotated text root on Canvas keeps its frame centered', async () => {
+    const { canvas } = await importWithFakeCocos(makeSpec({
+        isRoot: true, figmaType: 'TEXT', kind: 'richText', rotation: -35,
+        frame: { x: 70, y: 20, width: 48, height: 16 },
+        textStyle: { textAlignHorizontal: 'RIGHT', textAlignVertical: 'TOP' },
+    }), 1.5);
+    const text = canvas.children[0];
+    assert.equal(text.euler.z, -35);
+    assertTextPlacement(text, 'RIGHT', 'TOP', { x: 0, y: 0 });
+});
+
+test('reimporting a rotated folded Label uses its unrotated size and local matrix exactly once', async () => {
+    const f = nestedPrefabFixture();
+    const text = makeSpec({
+        figmaId: 'amount', kind: 'label', aliasFigmaIds: ['inner-text'], flattenBoundary: true,
+        frame: { x: 1030, y: 520, width: 12, height: 40 }, intrinsicSize: { width: 40, height: 12 },
+        relativeTransform: [[0, 1, 30], [-1, 0, 60]], rotation: 90,
+        textStyle: { textAutoResize: 'NONE', textAlignHorizontal: 'RIGHT', textAlignVertical: 'BOTTOM' },
+    });
+    const first = await f.import([text], 2);
+    const imported = f.root.children[0];
+    assert.equal(first.nodeMap['inner-text'], imported.uuid);
+    assert.deepEqual(imported.getComponent(UITransform).contentSize, { width: 80, height: 24 });
+    assert.equal(imported.euler.z, 90);
+    // The bottom-right corner (40, 12) maps to (42, 20) in the 100 x 80 parent.
+    assert.ok(Math.abs(imported.position.x + 16) < 1e-8);
+    assert.ok(Math.abs(imported.position.y - 40) < 1e-8);
+    assertTextPlacement(imported, 'RIGHT', 'BOTTOM', { x: -28, y: 0 });
+    const second = await f.import([text], 2);
+    assert.equal(f.root.children[0], imported);
+    assert.deepEqual(second.prefabSync.nodeFileIds, first.prefabSync.nodeFileIds);
+    assertTextPlacement(imported, 'RIGHT', 'BOTTOM', { x: -28, y: 0 });
+});
+
+test('hidden text retains its scaled frame center while changing alignment and renderer', async () => {
+    const f = nestedPrefabFixture();
+    const caption = makeSpec({
+        figmaId: 'hidden-caption', figmaType: 'TEXT', kind: 'label', visible: false,
+        frame: { x: 10, y: 5, width: 40, height: 12 }, rotation: -30,
+        textStyle: { textAutoResize: 'HEIGHT', textAlignHorizontal: 'CENTER', textAlignVertical: 'CENTER' },
+    });
+    caption.parentFrame = { x: 0, y: 0, width: 100, height: 80 };
+    await f.import([caption], 1.5);
+    const node = f.root.children[0];
+    node.setScale(-2, 0.75, 1);
+    node.setPosition(node.position.x, node.position.y, 7);
+    for (const kind of ['label', 'richText', 'label']) {
+        await f.import([{ ...caption, kind, textStyle: {
+            ...caption.textStyle, textAlignHorizontal: 'LEFT', textAlignVertical: 'TOP',
+        } }], 1.5);
+        assert.equal(f.root.children[0], node);
+        assert.equal(node.active, false);
+        assert.equal(node.position.z, 7);
+        assert.deepEqual(node.scale, { x: -2, y: 0.75, z: 1 });
+        assertTextPlacement(node, 'LEFT', 'TOP', { x: -30, y: 43.5 });
+    }
+    await f.import([{ ...caption, action: 'empty' }], 1.5);
+    assert.deepEqual(node.getComponent(UITransform).anchorPoint, { x: 0.5, y: 0.5 });
+    assert.equal(node.position.x, -30);
+    assert.equal(node.position.y, 43.5);
 });
 
 test('does not let a mapped font resize the Figma text frame', async () => {
@@ -2254,7 +2358,8 @@ test('does not let a mapped font resize the Figma text frame', async () => {
     assert.equal(imported.getComponent(Label).font.widthFactor, 0.75);
     assert.equal(transform.width, 40);
     assert.equal(transform.height, 40);
-    assert.equal(imported.position.x - transform.width / 2, -40);
+    assertTextPlacement(imported, 'LEFT', 'CENTER', { x: -20, y: 15 });
+    assert.equal(imported.position.x, -40);
     assert.equal(imported.position.y + transform.height / 2, 35);
 });
 
@@ -2271,7 +2376,8 @@ test('does not import a __FigmaBackground child for clipped containers', async (
     const imported = environment.canvas.children[0];
     const background = imported.getChildByName('__FigmaBackground');
 
-    assert.ok(imported.getComponent(Mask));
+    assert.equal(imported.getComponent(Mask), null);
+    assert.equal(imported.getComponent(Graphics), null);
     assert.equal(imported.getComponent(Sprite), null);
     assert.equal(background, null);
 });
@@ -2825,83 +2931,37 @@ test('converts child nodes to center anchors without changing their Figma placem
     );
 });
 
-test('uses center anchors for ScrollView helpers without changing child placement', async () => {
-    const root = makeSpec({
-        name: 'Scroll',
-        kind: 'scrollView',
-        frame: { x: 0, y: 0, width: 100, height: 80 },
-        children: [makeSpec({
-            figmaId: '15:195',
-            name: 'Item',
-            frame: { x: 10, y: 5, width: 20, height: 10 },
-        })],
-    });
-    root.children[0].parentFrame = root.frame;
-    const environment = await importWithFakeCocos(root);
-    const imported = environment.canvas.children[0];
-    const view = imported.getChildByName('view');
-    const content = view.getChildByName('content');
-    const child = content.children[0];
-    const scroll = imported.getComponent(ScrollView);
+for (const overflowDirection of [
+    'VERTICAL_SCROLLING', 'HORIZONTAL_SCROLLING', 'HORIZONTAL_AND_VERTICAL_SCROLLING',
+]) {
+    for (const kind of ['node', 'scrollView']) {
+        test(`${kind} with ${overflowDirection} imports as a plain container with direct children`, async () => {
+            const root = makeSpec({
+                name: 'Scroll', kind, overflowDirection, clipsContent: true,
+                frame: { x: 0, y: 0, width: 100, height: 80 },
+                children: [
+                    makeSpec({ figmaId: 'item', name: 'Item', frame: { x: 10, y: 5, width: 20, height: 10 } }),
+                    makeSpec({ figmaId: 'overflow', name: 'Oversized', frame: { x: 90, y: 70, width: 30, height: 30 } }),
+                ],
+            });
+            for (const child of root.children) child.parentFrame = root.frame;
+            const environment = await importWithFakeCocos(root);
+            const imported = environment.canvas.children[0];
+            assert.equal(imported.getComponent(ScrollView), null);
+            assert.equal(imported.getComponent(Mask), null);
+            assert.equal(imported.getComponent(Graphics), null);
+            assert.deepEqual(imported.getComponent(UITransform).contentSize, { width: 100, height: 80 });
+            assert.deepEqual(imported.children.map((child) => child.name), ['Item', 'Oversized']);
+            for (const child of imported.children) {
+                assert.deepEqual(child.getComponent(UITransform).anchorPoint, { x: 0.5, y: 0.5 });
+            }
+            assert.deepEqual(imported.children.map(({ position: { x, y } }) => ({ x, y })),
+                [{ x: -30, y: 30 }, { x: 55, y: -45 }]);
+        });
+    }
+}
 
-    assert.deepEqual(imported.getComponent(UITransform).anchorPoint, { x: 0.5, y: 0.5 });
-    assert.deepEqual(view.getComponent(UITransform).anchorPoint, { x: 0.5, y: 0.5 });
-    assert.deepEqual(content.getComponent(UITransform).anchorPoint, { x: 0.5, y: 0.5 });
-    assert.deepEqual(
-        { x: view.position.x, y: view.position.y },
-        { x: 0, y: 0 },
-    );
-    assert.deepEqual(
-        { x: content.position.x, y: content.position.y },
-        { x: 0, y: 0 },
-    );
-    assert.equal(scroll.content, content);
-    assert.equal(scroll.view, view.getComponent(UITransform));
-    assert.deepEqual(child.getComponent(UITransform).anchorPoint, { x: 0.5, y: 0.5 });
-    assert.deepEqual(
-        { x: child.position.x, y: child.position.y },
-        { x: -30, y: 30 },
-    );
-});
-
-test('keeps an oversized centered ScrollView content aligned to the viewport top-left', async () => {
-    const root = makeSpec({
-        name: 'Scroll',
-        kind: 'scrollView',
-        overflowDirection: 'HORIZONTAL_AND_VERTICAL_SCROLLING',
-        frame: { x: 0, y: 0, width: 100, height: 80 },
-        children: [makeSpec({
-            figmaId: '15:196',
-            name: 'Overflow item',
-            frame: { x: 90, y: 70, width: 30, height: 30 },
-        })],
-    });
-    root.children[0].parentFrame = root.frame;
-    const environment = await importWithFakeCocos(root);
-    const imported = environment.canvas.children[0];
-    const view = imported.getChildByName('view');
-    const content = view.getChildByName('content');
-    const child = content.children[0];
-
-    assert.deepEqual(content.getComponent(UITransform).contentSize, { width: 120, height: 100 });
-    assert.deepEqual(
-        { x: content.position.x, y: content.position.y },
-        { x: 10, y: -10 },
-    );
-    assert.deepEqual(
-        { x: child.position.x, y: child.position.y },
-        { x: 45, y: -35 },
-    );
-    assert.deepEqual(
-        {
-            x: content.position.x + child.position.x,
-            y: content.position.y + child.position.y,
-        },
-        { x: 55, y: -45 },
-    );
-});
-
-test('rounds fractional ScrollView viewport and expanded content sizes without quantizing helper positions', async () => {
+test('stale ScrollView requests keep rounded frame and child sizes without enlarging the viewport', async () => {
     const root = makeSpec({
         name: 'FractionalScroll',
         kind: 'scrollView',
@@ -2915,219 +2975,118 @@ test('rounds fractional ScrollView viewport and expanded content sizes without q
     root.children[0].parentFrame = root.frame;
     const environment = await importWithFakeCocos(root, 1.25);
     const imported = environment.canvas.children[0];
-    const view = imported.getChildByName('view');
-    const content = view.getChildByName('content');
-    const child = content.children[0];
     assert.deepEqual(imported.getComponent(UITransform).contentSize, { width: 125.15, height: 100.71 });
-    assert.deepEqual(view.getComponent(UITransform).contentSize, { width: 125.15, height: 100.71 });
-    assert.deepEqual(content.getComponent(UITransform).contentSize, { width: 151.38, height: 126.25 });
-    assert.deepEqual(child.getComponent(UITransform).contentSize, { width: 38.73, height: 38.04 });
-    assert.ok(Math.abs(content.position.x - 13.115) < 1e-9);
-    assert.ok(Math.abs(content.position.y - (-12.77)) < 1e-9);
-    assert.ok(Math.abs(content.position.x - content.getComponent(UITransform).width / 2
-        + view.getComponent(UITransform).width / 2) < 1e-9, 'viewport and content left edges remain aligned');
-    assert.ok(Math.abs(content.position.y + content.getComponent(UITransform).height / 2
-        - view.getComponent(UITransform).height / 2) < 1e-9, 'viewport and content top edges remain aligned');
+    assert.deepEqual(imported.children[0].getComponent(UITransform).contentSize, { width: 38.73, height: 38.04 });
 });
 
-test('does not expand the cross axis of a single-axis ScrollView', async () => {
-    const root = makeSpec({
-        name: 'VerticalScroll',
-        kind: 'scrollView',
-        overflowDirection: 'VERTICAL_SCROLLING',
-        frame: { x: 0, y: 0, width: 100, height: 80 },
-        children: [makeSpec({
-            figmaId: '15:197',
-            name: 'Clipped item',
-            frame: { x: 90, y: 70, width: 30, height: 30 },
-        })],
-    });
-    root.children[0].parentFrame = root.frame;
-    const environment = await importWithFakeCocos(root);
-    const imported = environment.canvas.children[0];
-    const view = imported.getChildByName('view');
-    const content = view.getChildByName('content');
-    const scroll = imported.getComponent(ScrollView);
+test('Prefab reimport retires managed scroll helpers and keeps mapped and manual children', async () => {
+    const fixture = maskPrefabFixture();
+    fixture.spec.kind = 'scrollView';
+    fixture.spec.overflowDirection = 'VERTICAL_SCROLLING';
+    const first = await fixture.import();
+    const root = fixture.environment.canvas;
+    const clip = root.getChildByName('Clip');
+    const { view, content, scroll } = seedLegacyScroll(root, first.prefabSync);
+    const retired = [scroll, ...view.components, ...content.components].map((component) => component.__prefab.fileId);
+    content.setPosition(7, -9, 0);
+    const manual = new FakeNode('ManualBadge');
+    manual._prefab = { root, asset: root._prefab.asset, fileId: 'manualBadge' };
+    manual.setPosition(3, 8, 0);
+    content.addChild(manual);
+    const world = manual.worldPosition();
 
-    assert.deepEqual(content.getComponent(UITransform).contentSize, { width: 100, height: 100 });
-    assert.deepEqual(
-        { x: content.position.x, y: content.position.y },
-        { x: 0, y: -10 },
-    );
-    assert.equal(scroll.horizontal, false);
-    assert.equal(scroll.vertical, true);
-});
-
-test('supports a horizontal-only ScrollView without expanding its vertical axis', async () => {
-    const root = makeSpec({
-        name: 'HorizontalScroll',
-        kind: 'scrollView',
-        overflowDirection: 'HORIZONTAL_SCROLLING',
-        frame: { x: 0, y: 0, width: 100, height: 80 },
-        children: [makeSpec({
-            figmaId: '15:199',
-            name: 'Clipped item',
-            frame: { x: 90, y: 70, width: 30, height: 30 },
-        })],
-    });
-    root.children[0].parentFrame = root.frame;
-    const environment = await importWithFakeCocos(root);
-    const imported = environment.canvas.children[0];
-    const content = imported.getChildByName('view').getChildByName('content');
-    const scroll = imported.getComponent(ScrollView);
-
-    assert.deepEqual(content.getComponent(UITransform).contentSize, { width: 120, height: 80 });
-    assert.deepEqual(
-        { x: content.position.x, y: content.position.y },
-        { x: 10, y: 0 },
-    );
-    assert.equal(scroll.horizontal, true);
-    assert.equal(scroll.vertical, false);
-});
-
-test('uses the centered content size for ScrollView counter-axis alignment', async () => {
-    const root = makeSpec({
-        name: 'BothAxesScroll',
-        kind: 'scrollView',
-        overflowDirection: 'HORIZONTAL_AND_VERTICAL_SCROLLING',
-        layout: {
-            mode: 'VERTICAL',
-            paddingLeft: 90,
-            counterAlign: 'MIN',
-        },
-        frame: { x: 0, y: 0, width: 100, height: 80 },
-        children: [makeSpec({
-            figmaId: '15:198',
-            name: 'Wide offset item',
-            frame: { x: 90, y: 70, width: 30, height: 30 },
-        })],
-    });
-    root.children[0].parentFrame = root.frame;
-    const environment = await importWithFakeCocos(root);
-    const imported = environment.canvas.children[0];
-    const content = imported.getChildByName('view').getChildByName('content');
-    const child = content.children[0];
-
-    assert.deepEqual(content.getComponent(UITransform).contentSize, { width: 120, height: 100 });
-    assert.equal(child.position.x, 45);
-    assert.equal(content.position.x + child.position.x, 55);
-});
-
-test('keeps CENTER counter-alignment relative to the Figma viewport after content expansion', async () => {
-    const root = makeSpec({
-        name: 'CenteredBothAxesScroll',
-        kind: 'scrollView',
-        overflowDirection: 'HORIZONTAL_AND_VERTICAL_SCROLLING',
-        layout: {
-            mode: 'VERTICAL',
-            counterAlign: 'CENTER',
-        },
-        frame: { x: 0, y: 0, width: 100, height: 80 },
-        children: [
-            makeSpec({
-                figmaId: '15:201',
-                name: 'Wide item',
-                frame: { x: -10, y: 0, width: 120, height: 20 },
-            }),
-            makeSpec({
-                figmaId: '15:202',
-                name: 'Centered item',
-                frame: { x: 40, y: 30, width: 20, height: 20 },
-            }),
-        ],
-    });
-    for (const child of root.children) {
-        child.parentFrame = root.frame;
-    }
-    const environment = await importWithFakeCocos(root);
-    const imported = environment.canvas.children[0];
-    const content = imported.getChildByName('view').getChildByName('content');
-    const centered = content.children.find((child) => child.name === 'Centered item');
-
-    assert.deepEqual(content.getComponent(UITransform).contentSize, { width: 110, height: 80 });
-    assert.equal(content.position.x, 5);
-    assert.equal(centered.position.x, -5);
-    assert.equal(content.position.x + centered.position.x, 0);
-});
-
-test('reuses content Layout across reimports and clears it when auto-layout is removed', async () => {
-    const environment = fakeCocos();
-    const originalLoad = Module._load;
-    Module._load = function load(request, parent, isMain) {
-        if (request === 'cc') {
-            return environment.cc;
-        }
-        return originalLoad.call(this, request, parent, isMain);
-    };
-    const firstRoot = makeSpec({
-        figmaId: '15:220',
-        name: 'Scroll',
-        kind: 'scrollView',
-        layout: { mode: 'VERTICAL' },
-    });
+    fixture.spec.layout.mode = 'VERTICAL';
+    let prefabSync;
+    FakeNode.deferComponentRemoval = true;
     try {
-        const first = await methods.importDocument({
-            packageName: 'figma-importer-cocos',
-            fileKey: 'file-key',
-            rootName: 'Test',
-            rootFrame: firstRoot.frame,
-            scale: 1,
-            updateExisting: false,
-            existingMap: {},
-            centerInCanvas: true,
-            roots: [firstRoot],
-        });
-        const imported = environment.canvas.children[0];
-        const content = imported.getChildByName('view').getChildByName('content');
-        const firstScroll = imported.getComponent(ScrollView);
-        const firstLayout = content.getComponent(Layout);
-        assert.ok(firstLayout);
-
-        const secondRoot = makeSpec({
-            figmaId: '15:220',
-            name: 'Scroll',
-            kind: 'scrollView',
-            layout: { mode: 'HORIZONTAL' },
-        });
-        const second = await methods.importDocument({
-            packageName: 'figma-importer-cocos',
-            fileKey: 'file-key',
-            rootName: 'Test',
-            rootFrame: secondRoot.frame,
-            scale: 1,
-            updateExisting: true,
-            existingMap: first.nodeMap,
-            centerInCanvas: true,
-            roots: [secondRoot],
-        });
-        assert.equal(imported.getComponent(ScrollView), firstScroll);
-        assert.equal(content.getComponent(Layout), firstLayout);
-        assert.equal(firstLayout.type, Layout.Type.HORIZONTAL);
-
-        const thirdRoot = makeSpec({
-            figmaId: '15:220',
-            name: 'Scroll',
-            kind: 'scrollView',
-        });
-        await methods.importDocument({
-            packageName: 'figma-importer-cocos',
-            fileKey: 'file-key',
-            rootName: 'Test',
-            rootFrame: thirdRoot.frame,
-            scale: 1,
-            updateExisting: true,
-            existingMap: second.nodeMap,
-            centerInCanvas: true,
-            roots: [thirdRoot],
-        });
-
-        assert.equal(content.getComponent(Layout), null);
+        prefabSync = (await fixture.import()).prefabSync;
+        assert.equal(root.getComponent(ScrollView), null);
     } finally {
-        Module._load = originalLoad;
+        FakeNode.deferComponentRemoval = false;
     }
+    assert.equal(root.getChildByName('view'), null);
+    assert.equal(view.parent, null);
+    assert.equal(root.getChildByName('Clip'), clip);
+    assert.equal(manual.parent, root);
+    assert.deepEqual(manual.worldPosition(), world);
+    assert.deepEqual(prefabSync.nodeFileIds, first.prefabSync.nodeFileIds);
+    assert.deepEqual(prefabSync.managedHelperFileIds, []);
+    for (const id of retired) assert.equal(prefabSync.managedComponentFileIds.includes(id), false);
+
+    const layout = root.getComponent(Layout);
+    assert.equal(layout.type, Layout.Type.VERTICAL);
+    fixture.spec.layout.mode = 'HORIZONTAL';
+    await fixture.import();
+    assert.equal(root.getComponent(Layout), layout);
+    assert.equal(layout.type, Layout.Type.HORIZONTAL);
+    fixture.spec.layout.mode = 'NONE';
+    await fixture.import();
+    assert.equal(root.getComponent(Layout), null);
+    assert.equal(root.getComponent(ScrollView), null);
+    assert.equal(root.getChildByName('view'), null);
+    assert.equal(root.getChildByName('Clip'), clip);
+    assert.equal(manual.parent, root);
 });
 
-test('reuses ordinary Layout and Mask components across incremental imports', async () => {
+test('a renamed managed viewport survives transform-only updates and retires on normal reimport', async () => {
+    const f = nestedPrefabFixture();
+    const slot = makeSpec({ figmaId: 'list', name: 'List' });
+    const first = await f.import([slot]);
+    const node = f.root.children[0];
+    const { view, content, scroll } = seedLegacyScroll(node, first.prefabSync);
+    view.name = 'My viewport';
+    content.name = 'My content';
+    const preserved = await f.import([{ ...slot, action: 'transform' }]);
+    assert.equal(node.getComponent(ScrollView), scroll);
+    assert.deepEqual(preserved.prefabSync.managedHelperFileIds, first.prefabSync.managedHelperFileIds);
+    const after = await f.import([slot]);
+    assert.equal(node.getComponent(ScrollView), null);
+    assert.equal(view.parent, null);
+    assert.equal(content.parent, null);
+    assert.deepEqual(after.prefabSync.managedHelperFileIds, []);
+});
+
+test('selecting a common List checks legacy viewport scripts before creating the instance', async () => {
+    const f = nestedPrefabFixture();
+    const first = await f.import([makeSpec({ figmaId: 'slot', name: 'Original' })]);
+    const node = f.root.children[0];
+    const { view, content } = seedLegacyScroll(node, first.prefabSync);
+    const script = content.addComponent(f.AuthoredScript);
+    const selected = prefabSpec('slot', 'list-asset', { prefabFitToFrame: true });
+    await assert.rejects(f.import([selected]), /不是 Figma Importer 创建的/);
+    assert.equal(f.calls.length, 0);
+    assert.equal(node.getChildByName('view'), view);
+    assert.equal(content.getComponent(f.AuthoredScript), script);
+    content.removeComponent(script);
+    const after = await f.import([selected]);
+    assert.equal(node.parent, null);
+    assert.deepEqual(after.prefabSync.managedHelperFileIds, []);
+    const list = f.root.children[0];
+    const ownScroll = list.addComponent(ScrollView);
+    const ownView = list.children[0];
+    const ownMask = ownView.addComponent(Mask);
+    const ownGraphics = ownView.getComponent(Graphics);
+    assert.ok(ownGraphics);
+    await f.import([selected]);
+    assert.equal(f.root.children[0], list);
+    assert.equal(list.getComponent(ScrollView), ownScroll);
+    assert.equal(ownView.getComponent(Mask), ownMask);
+    assert.equal(ownView.getComponent(Graphics), ownGraphics);
+});
+
+test('removing an obsolete nested scroll subtree checks scripts on its managed helpers', async () => {
+    const f = nestedPrefabFixture();
+    const first = await f.import([makeSpec({ figmaId: 'old', name: 'Old list' })]);
+    const node = f.root.children[0];
+    const { view } = seedLegacyScroll(node, first.prefabSync);
+    const script = view.addComponent(f.AuthoredScript);
+    await assert.rejects(f.import([]), /含有手工组件/);
+    assert.equal(node.parent, f.root);
+    assert.equal(view.parent, node);
+    assert.equal(view.getComponent(f.AuthoredScript), script);
+});
+
+test('reuses Layout without creating mask components across incremental imports', async () => {
     const environment = fakeCocos();
     const originalLoad = Module._load;
     Module._load = function load(request, parent, isMain) {
@@ -3165,9 +3124,10 @@ test('reuses ordinary Layout and Mask components across incremental imports', as
             roots: [firstRoot],
         });
         const imported = environment.canvas.children[0];
-        const firstMask = imported.getComponent(Mask);
-        const firstGraphics = imported.getComponent(Graphics);
         const firstLayout = imported.getComponent(Layout);
+        assert.ok(firstLayout);
+        assert.equal(imported.getComponent(Mask), null);
+        assert.equal(imported.getComponent(Graphics), null);
 
         const secondRoot = makeClippedLayout();
         await methods.importDocument({
@@ -3182,8 +3142,8 @@ test('reuses ordinary Layout and Mask components across incremental imports', as
             roots: [secondRoot],
         });
 
-        assert.equal(imported.getComponent(Mask), firstMask);
-        assert.equal(imported.getComponent(Graphics), firstGraphics);
+        assert.equal(imported.getComponent(Mask), null);
+        assert.equal(imported.getComponent(Graphics), null);
         assert.equal(imported.getComponent(Layout), firstLayout);
     } finally {
         Module._load = originalLoad;
@@ -3222,173 +3182,84 @@ test('waits for Cocos deferred renderer removal before adding an incompatible re
         const imported = environment.canvas.children[0];
         assert.ok(imported.getComponent(Sprite));
 
-        const graphicsRoot = makeSpec({
+        const labelRoot = makeSpec({
             figmaId: '15:240',
             name: 'ChangingRenderer',
+            figmaType: 'TEXT', kind: 'label', characters: 'Caption',
             fills: [{ type: 'SOLID', visible: true, color: { r: 1, g: 0, b: 0 } }],
         });
         await methods.importDocument({
             packageName: 'figma-importer-cocos',
             fileKey: 'file-key',
             rootName: 'Test',
-            rootFrame: graphicsRoot.frame,
+            rootFrame: labelRoot.frame,
             scale: 1,
             updateExisting: true,
             existingMap: first.nodeMap,
             centerInCanvas: true,
-            roots: [graphicsRoot],
+            roots: [labelRoot],
         });
 
         assert.equal(imported.getComponent(Sprite), null);
-        assert.ok(imported.getComponent(Graphics));
+        assert.ok(imported.getComponent(Label));
+        assert.equal(imported.getComponent(Graphics), null);
     } finally {
         FakeNode.deferComponentRemoval = false;
         Module._load = originalLoad;
     }
 });
 
-test('removes obsolete ScrollView helpers when a reimported node becomes a normal container', async () => {
-    const environment = fakeCocos();
-    const originalLoad = Module._load;
-    Module._load = function load(request, parent, isMain) {
-        if (request === 'cc') {
-            return environment.cc;
-        }
-        return originalLoad.call(this, request, parent, isMain);
-    };
-    const firstRoot = makeSpec({
-        figmaId: '15:210',
-        name: 'list_rewards',
-        kind: 'scrollView',
-        children: [makeSpec({
-            figmaId: '15:211',
-            name: 'Reward',
-            frame: { x: 10, y: 5, width: 20, height: 10 },
-        })],
+test('reimport retires a managed scroll hierarchy even when its content reference is missing', async () => {
+    const fixture = maskPrefabFixture();
+    const item = makeSpec({
+        figmaId: '15:211', name: 'Reward', frame: { x: 10, y: 5, width: 20, height: 10 },
     });
-    firstRoot.children[0].parentFrame = firstRoot.frame;
-    try {
-        const first = await methods.importDocument({
-            packageName: 'figma-importer-cocos',
-            fileKey: 'file-key',
-            rootName: 'Test',
-            rootFrame: firstRoot.frame,
-            scale: 1,
-            updateExisting: false,
-            existingMap: {},
-            centerInCanvas: true,
-            roots: [firstRoot],
-        });
-        const imported = environment.canvas.children[0];
-        assert.ok(imported.getChildByName('view'));
-        imported.getComponent(ScrollView)._content = null;
-        const legacy = new FakeNode('__FigmaContent');
-        imported.addChild(legacy);
+    item.parentFrame = fixture.spec.frame;
+    fixture.spec.children = [item];
+    const first = await fixture.import();
+    const root = fixture.environment.canvas;
+    const reward = root.getChildByName('Reward');
+    const { scroll } = seedLegacyScroll(root, first.prefabSync);
+    scroll.content = null;
+    const legacy = new FakeNode('__FigmaContent');
+    root.addChild(legacy);
+    markLegacyHelper(legacy, root, first.prefabSync);
 
-        const secondRoot = makeSpec({
-            figmaId: '15:210',
-            name: 'list_rewards',
-            kind: 'node',
-            children: [makeSpec({
-                figmaId: '15:211',
-                name: 'Reward',
-                frame: { x: 10, y: 5, width: 20, height: 10 },
-            })],
-        });
-        secondRoot.children[0].parentFrame = secondRoot.frame;
-        await methods.importDocument({
-            packageName: 'figma-importer-cocos',
-            fileKey: 'file-key',
-            rootName: 'Test',
-            rootFrame: secondRoot.frame,
-            scale: 1,
-            updateExisting: true,
-            existingMap: first.nodeMap,
-            centerInCanvas: true,
-            roots: [secondRoot],
-        });
-
-        assert.equal(imported.getComponent(ScrollView), null);
-        assert.equal(imported.getChildByName('view'), null);
-        assert.equal(imported.getChildByName('__FigmaContent'), null);
-        assert.equal(imported.children.length, 1);
-        assert.equal(imported.children[0].name, 'Reward');
-        assert.deepEqual(imported.children[0].getComponent(UITransform).anchorPoint, { x: 0.5, y: 0.5 });
-        assert.deepEqual(
-            { x: imported.children[0].position.x, y: imported.children[0].position.y },
-            { x: -30, y: 30 },
-        );
-    } finally {
-        Module._load = originalLoad;
-    }
+    const second = await fixture.import();
+    assert.equal(root.getComponent(ScrollView), null);
+    assert.equal(root.getChildByName('view'), null);
+    assert.equal(root.getChildByName('__FigmaContent'), null);
+    assert.equal(root.children.length, 1);
+    assert.equal(root.children[0], reward);
+    assert.deepEqual(reward.getComponent(UITransform).anchorPoint, { x: 0.5, y: 0.5 });
+    assert.deepEqual({ x: reward.position.x, y: reward.position.y }, { x: -30, y: 30 });
+    assert.deepEqual(second.prefabSync.managedHelperFileIds, []);
 });
 
-for (const rootWithoutMask of [false, true]) {
-test(`recreates Graphics after removing a deferred Mask (${rootWithoutMask ? 'import root' : 'clipping disabled'})`, async () => {
-    const environment = fakeCocos();
-    const originalLoad = Module._load;
-    Module._load = function load(request, parent, isMain) {
-        if (request === 'cc') {
-            return environment.cc;
-        }
-        return originalLoad.call(this, request, parent, isMain);
-    };
-    try {
-        const firstRoot = makeSpec({
-            figmaId: '15:250',
-            name: 'ClippedContainer',
-            clipsContent: true,
-            children: [makeSpec({ figmaId: '15:251', name: 'Child' })],
+for (const replacementKind of ['label', 'sprite']) {
+    test(`waits for legacy Prefab Mask and Graphics removal before adding a ${replacementKind}`, async () => {
+        const fixture = maskPrefabFixture();
+        await fixture.import();
+        const clip = fixture.environment.canvas.getChildByName('Clip');
+        const legacyIds = fixture.addLegacyRenderer(clip, true);
+        fixture.spec.children[0] = makeSpec({
+            figmaId: 'clip', name: 'Clip', kind: replacementKind,
+            ...(replacementKind === 'label'
+                ? { figmaType: 'TEXT', characters: 'Caption' }
+                : { action: 'render', sprite: { uuid: 'sprite-frame', url: 'db://assets/image.png', sliced: false } }),
         });
-        firstRoot.children[0].parentFrame = firstRoot.frame;
-        const first = await methods.importDocument({
-            packageName: 'figma-importer-cocos',
-            fileKey: 'file-key',
-            rootName: 'Test',
-            rootFrame: firstRoot.frame,
-            scale: 1,
-            updateExisting: false,
-            existingMap: {},
-            centerInCanvas: true,
-            roots: [firstRoot],
-        });
-        const imported = environment.canvas.children[0];
-        const oldGraphics = imported.getComponent(Graphics);
-        assert.ok(imported.getComponent(Mask));
-        assert.ok(oldGraphics);
-
         FakeNode.deferComponentRemoval = true;
-        const secondRoot = makeSpec({
-            figmaId: '15:250',
-            name: 'ClippedContainer',
-            isRoot: rootWithoutMask,
-            clipsContent: rootWithoutMask,
-            fills: [{ type: 'SOLID', visible: true, color: { r: 1, g: 0, b: 0 } }],
-            children: [makeSpec({ figmaId: '15:251', name: 'Child' })],
-        });
-        secondRoot.children[0].parentFrame = secondRoot.frame;
-        await methods.importDocument({
-            packageName: 'figma-importer-cocos',
-            fileKey: 'file-key',
-            rootName: 'Test',
-            rootFrame: secondRoot.frame,
-            scale: 1,
-            updateExisting: true,
-            existingMap: first.nodeMap,
-            centerInCanvas: true,
-            roots: [secondRoot],
-        });
-
-        const graphics = imported.getComponent(Graphics);
-        assert.equal(imported.getComponent(Mask), null);
-        assert.ok(graphics);
-        assert.notEqual(graphics, oldGraphics);
-        assert.equal(graphics.enabled, true);
-    } finally {
-        FakeNode.deferComponentRemoval = false;
-        Module._load = originalLoad;
-    }
-});
+        try {
+            const { prefabSync } = await fixture.import();
+            assert.equal(fixture.environment.canvas.getChildByName('Clip'), clip);
+            assert.equal(clip.getComponent(Mask), null);
+            assert.equal(clip.getComponent(Graphics), null);
+            assert.ok(clip.getComponent(replacementKind === 'label' ? Label : Sprite));
+            for (const id of legacyIds) assert.equal(prefabSync.managedComponentFileIds.includes(id), false);
+        } finally {
+            FakeNode.deferComponentRemoval = false;
+        }
+    });
 }
 
 test('waits for obsolete LabelOutline before configuring built-in Label outline', async () => {
@@ -3552,6 +3423,7 @@ test('resets reused Label state and keeps the updated Figma text frame', async (
         const imported = environment.canvas.children[0];
         const label = imported.getComponent(Label);
         assert.ok(label.font);
+        assert.equal(label.lineHeight, 27);
         assert.equal(label.color.r, 255);
         assert.equal(label.color.g, 0);
 
@@ -3562,7 +3434,7 @@ test('resets reused Label state and keeps the updated Figma text frame', async (
             kind: 'label',
             frame: { x: 0, y: 0, width: 72, height: 36 },
             characters: '更长的文字\n第二行',
-            textStyle: { fontSize: 18, lineHeightPx: 20 },
+            textStyle: { fontSize: 21, lineHeightPx: 20 },
         });
         await methods.importDocument({
             packageName: 'figma-importer-cocos',
@@ -3577,6 +3449,7 @@ test('resets reused Label state and keeps the updated Figma text frame', async (
         });
 
         assert.equal(imported.getComponent(Label), label);
+        assert.equal(label.lineHeight, 31.5);
         assert.equal(label.font, null);
         assert.equal(label.overflow, Label.Overflow.NONE);
         assert.deepEqual(
@@ -3630,7 +3503,7 @@ test('creates an editable RichText placeholder without a Label renderer', async 
         assert.equal(imported.getComponent(Label), null);
         assert.equal(richText.string, '');
         assert.equal(richText.fontSize, 20);
-        assert.equal(richText.lineHeight, 22);
+        assert.equal(richText.lineHeight, 30);
         assert.equal(richText.maxWidth, 400);
         assert.equal(richText.horizontalAlign, RichText.HorizontalAlign.LEFT);
         assert.equal(richText.verticalAlign, RichText.VerticalAlign.TOP);
@@ -4012,10 +3885,8 @@ test('removes stale imported descendants when a layered node becomes one PNG whi
         });
         const imported = environment.canvas.children[0];
         const oldChild = imported.children[0];
-        const oldView = oldChild.getChildByName('view');
-        const oldContent = oldView.getChildByName('content');
         const manualChild = new FakeNode('ManualBadge');
-        oldContent.addChild(manualChild);
+        oldChild.getChildByName('OldGeneratedItem').addChild(manualChild);
 
         const secondRoot = makeSpec({
             figmaId: '15:290',
@@ -4039,8 +3910,6 @@ test('removes stale imported descendants when a layered node becomes one PNG whi
 
         assert.ok(imported.getComponent(Sprite));
         assert.equal(oldChild.parent, null);
-        assert.equal(oldView.parent, null);
-        assert.equal(oldContent.parent, null);
         assert.equal(manualChild.parent, imported);
         assert.deepEqual(imported.children.map((child) => child.name), ['ManualBadge']);
         assert.equal(second.nodeMap['15:291'], undefined);
@@ -4050,141 +3919,80 @@ test('removes stale imported descendants when a layered node becomes one PNG whi
     }
 });
 
-test('preserves manual children when the same nested ScrollView becomes one PNG', async () => {
-    const environment = fakeCocos();
-    const originalLoad = Module._load;
-    Module._load = function load(request, parent, isMain) {
-        if (request === 'cc') {
-            return environment.cc;
-        }
-        return originalLoad.call(this, request, parent, isMain);
-    };
+test('preserves manual children when a managed nested ScrollView becomes one PNG', async () => {
+    const fixture = nestedPrefabFixture();
+    const oldGeneratedSpec = makeSpec({
+        figmaId: '15:312',
+        name: 'OldGeneratedItem',
+        frame: { x: 14, y: 14, width: 20, height: 10 },
+    });
+    const firstTarget = makeSpec({
+        figmaId: '15:311',
+        name: 'img_reward_bg',
+        kind: 'scrollView',
+        overflowDirection: 'VERTICAL_SCROLLING',
+        frame: { x: 10, y: 10, width: 60, height: 40 },
+        children: [oldGeneratedSpec],
+    });
+    firstTarget.parentFrame = makeSpec().frame;
+    oldGeneratedSpec.parentFrame = firstTarget.frame;
+    const first = await fixture.import([firstTarget]);
+    const target = fixture.root.getChildByName('img_reward_bg');
+    const { view, content } = seedLegacyScroll(target, first.prefabSync);
+    const oldGenerated = content.getChildByName('OldGeneratedItem');
+    content.setPosition(7, -9, 0);
+
+    const legacy = new FakeNode('__FigmaContent');
+    legacy.setPosition(-6, 8, 0);
+    target.addChild(legacy);
+    const background = new FakeNode('__FigmaBackground');
+    background.setPosition(4, -7, 0);
+    target.addChild(background);
+    for (const helper of [legacy, background]) markLegacyHelper(helper, target, first.prefabSync);
+
+    const manualChildren = [
+        [content, 'ManualBadge', 3, 4],
+        [view, 'ViewOverlay', -5, 6],
+        [legacy, 'LegacyManualBadge', 2, 5],
+        [background, 'BackgroundManualBadge', 8, 3],
+    ].map(([parent, name, x, y]) => {
+        const child = new FakeNode(name);
+        child._prefab = { root: fixture.root, asset: target._prefab.asset, fileId: name };
+        child.setPosition(x, y, 0);
+        parent.addChild(child);
+        return { child, world: child.worldPosition() };
+    });
+
+    const secondTarget = makeSpec({
+        figmaId: '15:311',
+        name: 'img_reward_bg',
+        action: 'render',
+        kind: 'sprite',
+        frame: firstTarget.frame,
+        sprite: { uuid: 'whole-layer', url: 'db://assets/img_reward_bg.png', sliced: false },
+    });
+    secondTarget.parentFrame = firstTarget.parentFrame;
+    FakeNode.deferNodeDestruction = true;
     try {
-        const oldGeneratedSpec = makeSpec({
-            figmaId: '15:312',
-            name: 'OldGeneratedItem',
-            frame: { x: 14, y: 14, width: 20, height: 10 },
-        });
-        const firstTarget = makeSpec({
-            figmaId: '15:311',
-            name: 'img_reward_bg',
-            kind: 'scrollView',
-            overflowDirection: 'VERTICAL_SCROLLING',
-            frame: { x: 10, y: 10, width: 60, height: 40 },
-            children: [oldGeneratedSpec],
-        });
-        const firstRoot = makeSpec({
-            figmaId: '15:310',
-            name: 'ScreenRoot',
-            children: [firstTarget],
-        });
-        firstTarget.parentFrame = firstRoot.frame;
-        oldGeneratedSpec.parentFrame = firstTarget.frame;
-        const first = await methods.importDocument({
-            packageName: 'figma-importer-cocos',
-            fileKey: 'file-key',
-            rootName: 'Test',
-            rootFrame: firstRoot.frame,
-            scale: 1,
-            updateExisting: false,
-            existingMap: {},
-            centerInCanvas: true,
-            roots: [firstRoot],
-        });
-        const imported = environment.canvas.children[0];
-        const target = imported.getChildByName('img_reward_bg');
-        const oldView = target.getChildByName('view');
-        const oldContent = oldView.getChildByName('content');
-        const oldGenerated = oldContent.getChildByName('OldGeneratedItem');
-        oldContent.setPosition(7, -9, 0);
-
-        const manualChild = new FakeNode('ManualBadge');
-        manualChild.setPosition(3, 4, 0);
-        oldContent.addChild(manualChild);
-        const manualWorldBefore = manualChild.worldPosition();
-
-        const viewManual = new FakeNode('ViewOverlay');
-        viewManual.setPosition(-5, 6, 0);
-        oldView.addChild(viewManual);
-        const viewManualWorldBefore = viewManual.worldPosition();
-
-        const legacy = new FakeNode('__FigmaContent');
-        legacy.setPosition(-6, 8, 0);
-        target.addChild(legacy);
-        const legacyManual = new FakeNode('LegacyManualBadge');
-        legacyManual.setPosition(2, 5, 0);
-        legacy.addChild(legacyManual);
-        const legacyWorldBefore = legacyManual.worldPosition();
-
-        const background = new FakeNode('__FigmaBackground');
-        background.setPosition(4, -7, 0);
-        target.addChild(background);
-        const backgroundManual = new FakeNode('BackgroundManualBadge');
-        backgroundManual.setPosition(8, 3, 0);
-        background.addChild(backgroundManual);
-        const backgroundManualWorldBefore = backgroundManual.worldPosition();
-
-        const secondTarget = makeSpec({
-            figmaId: '15:311',
-            name: 'img_reward_bg',
-            action: 'render',
-            kind: 'sprite',
-            frame: firstTarget.frame,
-            sprite: { uuid: 'whole-layer', url: 'db://assets/img_reward_bg.png', sliced: false },
-            children: [],
-        });
-        const secondRoot = makeSpec({
-            figmaId: '15:310',
-            name: 'ScreenRoot',
-            children: [secondTarget],
-        });
-        secondTarget.parentFrame = secondRoot.frame;
-        FakeNode.deferNodeDestruction = true;
-        const second = await methods.importDocument({
-            packageName: 'figma-importer-cocos',
-            fileKey: 'file-key',
-            rootName: 'Test',
-            rootFrame: secondRoot.frame,
-            scale: 1,
-            updateExisting: true,
-            existingMap: first.nodeMap,
-            centerInCanvas: true,
-            roots: [secondRoot],
-        });
+        const second = await fixture.import([secondTarget]);
         await new Promise((resolve) => setTimeout(resolve, 10));
-
+        assert.equal(fixture.root.getChildByName('img_reward_bg'), target);
         assert.ok(target.getComponent(Sprite));
         assert.equal(target.getComponent(ScrollView), null);
-        assert.equal(target.getChildByName('view'), null);
-        assert.equal(target.getChildByName('__FigmaContent'), null);
-        assert.equal(target.getChildByName('__FigmaBackground'), null);
-        assert.equal(oldView.parent, null);
-        assert.equal(oldContent.parent, null);
-        assert.equal(legacy.parent, null);
-        assert.equal(background.parent, null);
-        assert.equal(oldGenerated.parent, null);
-        assert.equal(oldGenerated.destroyed, true);
-        assert.equal(background.destroyed, true);
-        assert.equal(manualChild.parent, target);
-        assert.equal(viewManual.parent, target);
-        assert.equal(legacyManual.parent, target);
-        assert.equal(backgroundManual.parent, target);
-        assert.notEqual(manualChild.destroyed, true);
-        assert.notEqual(viewManual.destroyed, true);
-        assert.notEqual(legacyManual.destroyed, true);
-        assert.notEqual(backgroundManual.destroyed, true);
-        assert.equal(manualChild.lastKeepWorldTransform, true);
-        assert.equal(viewManual.lastKeepWorldTransform, true);
-        assert.equal(legacyManual.lastKeepWorldTransform, true);
-        assert.equal(backgroundManual.lastKeepWorldTransform, true);
-        assert.deepEqual(manualChild.worldPosition(), manualWorldBefore);
-        assert.deepEqual(viewManual.worldPosition(), viewManualWorldBefore);
-        assert.deepEqual(legacyManual.worldPosition(), legacyWorldBefore);
-        assert.deepEqual(backgroundManual.worldPosition(), backgroundManualWorldBefore);
+        for (const retired of [view, content, legacy, background, oldGenerated]) {
+            assert.equal(retired.parent, null);
+            assert.equal(retired.destroyed, true);
+        }
+        for (const { child, world } of manualChildren) {
+            assert.equal(child.parent, target);
+            assert.notEqual(child.destroyed, true);
+            assert.equal(child.lastKeepWorldTransform, true);
+            assert.deepEqual(child.worldPosition(), world);
+        }
+        assert.deepEqual(second.prefabSync.managedHelperFileIds, []);
         assert.equal(second.nodeMap['15:312'], undefined);
     } finally {
         FakeNode.deferNodeDestruction = false;
-        Module._load = originalLoad;
     }
 });
 
@@ -4653,10 +4461,9 @@ test('captures helpers and components that Creator assigns fileIds during creati
     environment.canvas.getComponent(UITransform).__prefab = { fileId: rootTransformFileId };
     const result = await importWithPrefabContext(environment, makeSpec({
         figmaId: 'auto-root',
-        name: 'Auto FileId Scroll',
-        kind: 'scrollView',
-        overflowDirection: 'VERTICAL_SCROLLING',
-        layout: { mode: 'VERTICAL' },
+        name: 'Auto FileId Tile',
+        action: 'render', kind: 'sprite', figmaType: 'ELLIPSE',
+        sprite: { uuid: 'tile-frame', url: 'db://assets/tile.png', tiled: true, sliced: false },
     }), {
         prefabUuid,
         rootFileId,
@@ -4666,13 +4473,13 @@ test('captures helpers and components that Creator assigns fileIds during creati
         managedHelperFileIds: [],
     });
 
-    const view = environment.canvas.getChildByName('view');
-    const content = view.getChildByName('content');
-    assert.ok(view._prefab.fileId);
-    assert.ok(content._prefab.fileId);
-    assert.ok(result.prefabSync.managedHelperFileIds.includes(view._prefab.fileId));
-    assert.ok(result.prefabSync.managedHelperFileIds.includes(content._prefab.fileId));
-    for (const component of [...view.components, ...content.components]) {
+    const mask = environment.canvas.getChildByName('__FigmaTiledMask');
+    const tile = mask.getChildByName('__FigmaTiledSprite');
+    assert.ok(mask._prefab.fileId);
+    assert.ok(tile._prefab.fileId);
+    assert.ok(result.prefabSync.managedHelperFileIds.includes(mask._prefab.fileId));
+    assert.ok(result.prefabSync.managedHelperFileIds.includes(tile._prefab.fileId));
+    for (const component of [...mask.components, ...tile.components]) {
         assert.ok(result.prefabSync.managedComponentFileIds.includes(component.__prefab.fileId));
     }
 });
@@ -4693,7 +4500,6 @@ test('blocks helper deletion when a user component is attached and keeps the sub
         name: 'Guarded Scroll',
         kind: 'scrollView',
         overflowDirection: 'VERTICAL_SCROLLING',
-        layout: { mode: 'VERTICAL' },
     }), {
         prefabUuid,
         rootFileId,
@@ -4702,7 +4508,7 @@ test('blocks helper deletion when a user component is attached and keeps the sub
         managedComponentFileIds: [rootTransformFileId],
         managedHelperFileIds: [],
     });
-    const view = environment.canvas.getChildByName('view');
+    const { view } = seedLegacyScroll(environment.canvas, first.prefabSync);
     class ManualHelperScript extends Component {}
     const manual = view.addComponent(ManualHelperScript);
     manual.__prefab = { fileId: 'manualHelperScriptFileId' };
@@ -4723,6 +4529,7 @@ test('blocks helper deletion when a user component is attached and keeps the sub
         /不是 Figma Importer 创建的/,
     );
     assert.equal(environment.canvas.name, 'Guarded Scroll');
+    assert.ok(environment.canvas.getComponent(ScrollView));
     assert.equal(environment.canvas.getChildByName('view'), view);
     assert.equal(view.getComponent(ManualHelperScript), manual);
     assert.notEqual(view.destroyed, true);
@@ -4774,7 +4581,6 @@ test('rejects a user-replaced ScrollView content slot before any mutation', asyn
         name: 'Owned Scroll Root',
         kind: 'scrollView',
         overflowDirection: 'VERTICAL_SCROLLING',
-        layout: { mode: 'VERTICAL' },
     });
     const first = await importWithPrefabContext(environment, scrollSpec, {
         prefabUuid,
@@ -4784,8 +4590,8 @@ test('rejects a user-replaced ScrollView content slot before any mutation', asyn
         managedComponentFileIds: [rootTransformFileId],
         managedHelperFileIds: [],
     });
-    const view = environment.canvas.getChildByName('view');
-    view.getChildByName('content').removeFromParent();
+    const { view, content } = seedLegacyScroll(environment.canvas, first.prefabSync);
+    content.removeFromParent();
     const manualContent = new FakeNode('content');
     manualContent._prefab = {
         fileId: 'manualContentSlotFileId',

@@ -2,6 +2,7 @@ import {
     blocksDescendants,
     isTerminalAction,
     isMergedResourceName,
+    isNodeOverrideKind,
     kindForImportAction,
     normalizeImportAction,
 } from '../../import-actions';
@@ -226,7 +227,9 @@ export function effectiveKindForNode(
         ? node.kind === 'auto' ? 'node' : node.kind
         : selectedKind;
     const decision = normalizeFigmaSliceDecision({ action, kind: resolvedKind, nineSlice }, node.patchCandidate);
-    return kindForImportAction(decision.kind, decision.action, decision.nineSlice);
+    // Keep retired kinds in old panel sessions on the automatic selection.
+    const kind = isNodeOverrideKind(decision.kind) ? decision.kind : 'auto';
+    return kindForImportAction(kind, decision.action, decision.nineSlice);
 }
 
 export function resolveEffectiveActions(
