@@ -7,6 +7,10 @@
                 <span class="credential-chevron" aria-hidden="true">⌄</span>
             </button>
         </div>
+        <nav class="import-modes" aria-label="导入模式">
+            <button type="button" id="mode-create" aria-pressed="true">新界面导入</button>
+            <button type="button" id="mode-optimize" aria-pressed="false">老界面优化</button>
+        </nav>
         <nav class="workflow-steps" aria-label="导入步骤">
             <button class="workflow-step is-current" data-workflow-step="1" type="button" aria-current="step"><span class="step-line"><span class="step-number">1</span><strong>读取设计</strong></span><span class="step-caption">当前步骤</span></button>
             <button class="workflow-step" data-workflow-step="2" type="button" disabled><span class="step-line"><span class="step-number">2</span><strong>调整节点</strong></span><span class="step-caption">待读取设计</span></button>
@@ -16,6 +20,11 @@
         <div id="workflow-context" class="workflow-context" hidden><span class="context-indicator" aria-hidden="true"></span><span id="workflow-file-name">尚未读取设计</span><button id="reopen-import-review" class="text-button" type="button" hidden>上次导入检查</button><button id="change-source" class="text-button" type="button">更换设计</button></div>
     </header>
 
+    <section id="optimization" hidden aria-label="老界面优化">
+        <div id="opt-steps" class="opt-steps"></div>
+        <div id="opt-message" role="status" aria-live="polite" hidden></div>
+        <div id="opt-body"></div>
+    </section>
     <div class="workflow-content">
         <div id="workflow-error" class="workflow-error" role="alert" hidden><span aria-hidden="true">!</span><p id="workflow-error-message"></p><button id="dismiss-workflow-error" class="icon-button" type="button" aria-label="关闭错误提示">×</button></div>
 

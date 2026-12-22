@@ -2,7 +2,7 @@
   "package_version": 2,
   "name": "figma-importer-cocos",
   "title": "Figma Importer",
-  "version": "1.0.84",
+  "version": "1.0.85",
   "description": "Figma UI importer for Cocos Creator 3.8.7",
   "main": "./dist/main.js",
   "author": "Figma Importer contributors",
@@ -19,7 +19,6 @@
     "watch": "tsc -p tsconfig.json --watch",
     "verify:mcp": "node scripts/verify-mcp.js",
     "verify:distribution": "node scripts/verify-distribution.js && npm run verify:mcp",
-    "deploy:local": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/deploy-local.ps1",
     "test": "npm run build && npm run verify:distribution && node --test tests/*.test.js",
     "check": "npm run test"
   },
@@ -58,6 +57,7 @@
       "script": "./dist/scene.js"
     },
     "messages": {
+      "optimize-prefab": { "methods": ["optimizePrefab"] },
       "resolve-batch-source": { "methods": ["resolveBatchSource"] },
       "activate-batch-item": { "methods": ["activateBatchItem"] },
       "sync-batch-items": { "methods": ["syncBatchItems"] },

@@ -326,7 +326,7 @@ test('keeps a renamed child as an independent Cocos node instead of folding it a
 test('writes a custom name into SceneNodeSpec without changing the original Figma node', () => {
     const root = node({ id: 'name:root', name: 'OriginalFrame' });
     const decisions = decisionsFor([root], {
-        'name:root': { name: 'PopupGuildPacket', explicit: false },
+        'name:root': { name: 'PopupDemoPacket', explicit: false },
     });
     const plans = compileImportPlan([root], decisions);
     const spec = makeSpec(
@@ -339,7 +339,7 @@ test('writes a custom name into SceneNodeSpec without changing the original Figm
         new Map(),
     );
 
-    assert.equal(spec.name, 'PopupGuildPacket');
+    assert.equal(spec.name, 'PopupDemoPacket');
     assert.equal(root.name, 'OriginalFrame');
 });
 

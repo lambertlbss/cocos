@@ -25,6 +25,7 @@ import { applyCommonListSpacing } from './importer/common-list-spacing';
 import { configurePrefabAttachment, createLinkedPrefabInstance, isInsideNestedPrefab, nativePrefabIdentity,
     ownedPrefabAttachment, rememberPrefabAttachment, removeOwnedPrefabAttachment } from './prefab-instance';
 import { normalizeCocosUuid } from './roundtrip/uuid';
+import { editLivePrefab, type LiveEdit } from './optimization/scene';
 
 module.paths.push(join(Editor.App.path, 'node_modules'));
 
@@ -1643,10 +1644,39 @@ export function load(): void {}
 
 export function unload(): void {}
 
+let optimizationFrames = new Map<string, any>();
+
 export const methods = {
     refreshReviewAfter,
     prepareReviewRemoval,
     finishReviewRemoval,
+    async optimizePrefab(payload: LiveEdit): Promise<boolean> {
+        const cc = require('cc');
+        if (payload.preload) {
+            const frames = new Map<string, any>();
+            for (const patch of payload.patches) {
+                if (patch.component !== 'cc.Sprite' || frames.has(String(patch.after))) continue;
+                const uuid = normalizeCocosUuid(String(patch.after));
+                frames.set(String(patch.after), await loadAsset(cc.assetManager, uuid));
+            }
+            optimizationFrames = frames;
+            return true;
+        }
+        const frames = optimizationFrames;
+        optimizationFrames = new Map();
+        const state = prefabEditingState(payload.prefabUuid, payload.rootFileId);
+        if (!state.ready || !state.rootUuid || state.rootUuid !== payload.rootUuid) throw new Error('编辑会话已改变。');
+        const root = (globalThis as any).cce.Scene.rootNode;
+        const nodes = prefabFileIdIndex(root, payload.prefabUuid);
+        for (const patch of payload.patches) {
+            const node = nodes.get(patch.nodeFileId);
+            if (!node || node === root || isInsideNestedPrefab(node,root) || nativePrefabIdentity(node)) {
+                throw new Error('禁止修改预制体根、嵌套实例或无法核实归属的节点。');
+            }
+        }
+        editLivePrefab(payload, nodes, cc, frames);
+        return true;
+    },
     inspectPrefabContext(payload: {
         prefabUuid: string;
         rootFileId?: string;

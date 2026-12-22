@@ -39,7 +39,7 @@ Figma 组件描述中的 Prefab 标记和旧 `prefab` TEXT 组件参数会自动
 
 旧有效 TEXT 属性仍优先，显式空值会禁用引用且不回退到描述。迁移时先写描述，再删除不再使用的 `prefab` TEXT 属性，以解除未绑定属性导致的 Figma `Invalid assets`；保留空属性会使描述不起作用。库组件需发布并由使用方文件接收更新，然后重新调用 `figma_importer_fetch_document`；面板中已有批量条目需移除重加。插件不额外请求远端尚未发布的描述，旧文档会话也不会自动更新。
 
-现有 UUID 关联、内部子树边界、普通 Scale 与 Popup 根宽高逻辑保持。该标记只选择已有 Cocos Prefab，不更新其内部业务组件或自动同步 Figma 库主组件内容。更新后完整重启 Creator；本轮完整 `npm test` 693/693，构建与分发检查通过，AJ 工程 66 个运行文件已部署并通过 SHA-256 校验；库发布及业务工程链路尚需现场验收。
+现有 UUID 关联、内部子树边界、普通 Scale 与 Popup 根宽高逻辑保持。该标记只选择已有 Cocos Prefab，不更新其内部业务组件或自动同步 Figma 库主组件内容。更新后完整重启 Creator；本轮完整 `npm test` 693/693，构建与分发检查通过；库发布及业务工程链路尚需现场验收。
 
 ### 1.0.67：Button ZoomScale 1.15 与 Figma 母组件倍率
 

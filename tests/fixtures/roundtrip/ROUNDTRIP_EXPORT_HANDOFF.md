@@ -6,7 +6,7 @@
 - Frozen files: `tests/fixtures/roundtrip/protocol-manifest.json`
 - Implementation: `src/shared/roundtrip-protocol.ts`, `canonical-json.ts`,
   `geometry-roundtrip.ts`, `roundtrip-safety.ts`
-- Consumer target: `C:\Users\lanbosheng\Desktop\figma_importer`
+- Consumer target: the Figma Importer for Cocos Creator repository root
 
 P0 writable fields are `position.xy`, `contentSize.wh`, and explicit
 `spriteFrame.uuid`. Nested Prefab internals, weak identities, structure, Layout/Widget-owned

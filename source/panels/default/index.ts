@@ -1,4 +1,5 @@
 import { readFileSync } from 'fs';
+import { OptimizationPanel } from './optimization';
 import { join } from 'path';
 import packageJSON from '../../../package.json';
 import { ImportReviewPanel } from './import-review';
@@ -2060,6 +2061,7 @@ module.exports = Editor.Panel.define({
         workflow = new PanelWorkflow(root(), () => ({ ...state, batch: batchContext(), validationError: commonListValidationError() }),
             (tab) => { void openImportReview(tab); });
         bindEvents();
+        new OptimizationPanel(root(), request, () => state.busy || !!workflow?.pending || !state.runtimeCompatible);
         try {
             const initial = await request<{
                 version?: string;

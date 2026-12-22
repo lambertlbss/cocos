@@ -9,7 +9,7 @@ const { tmpdir } = require('node:os');
 
 async function main() {
     const root = resolve(__dirname, '..');
-    const playwrightPath = process.env.PLAYWRIGHT_PATH || 'C:/Users/lanbosheng/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright';
+    const playwrightPath = process.env.PLAYWRIGHT_PATH || 'playwright';
     const { chromium } = require(playwrightPath);
     const temp = await mkdtemp(join(tmpdir(), 'cocos-batch-ui-'));
     const [template, css, packageJSON] = await Promise.all([
@@ -18,7 +18,7 @@ async function main() {
         readFile(join(root, 'package.json'), 'utf8'),
     ]);
     const modules = {};
-    for (const file of ['panels/default/index', 'panels/default/workflow', 'panels/default/model',
+    for (const file of ['panels/default/index', 'panels/default/optimization', 'panels/default/workflow', 'panels/default/model',
         'panels/default/import-review', 'import-actions', 'node-name', 'importer/fonts', 'importer/assets', 'figma/url',
         'importer/figma-data', 'roundtrip/storage-primitives', 'roundtrip/uuid',
         'figma/import-planner', 'figma/analyzer', 'figma/slicing', 'import-visibility', 'common-list', 'diagnostics', 'types']) {
@@ -46,6 +46,17 @@ async function main() {
         const settings={sourceUrl:'https://www.figma.com/design/example?node-id=10-1',assetFolder:'ui/images',prefabFolder:'ui/prefabs',localResourceFolders:[],localResourceFolder:'',scale:1,updateExisting:true,refreshAssets:false,autoSave:false,fontMap:{Inter:'db://assets/fonts/Saved_Inter_Not_Ready.ttf'}};
         window.savedSettings=settings;
         const request=async(_name,message,...args)=>{calls.push([message,...args]);
+            if(message==='optimize-prefab'){
+                if(args[0]==='invalidate')return;
+                if(args[0]==='preview')return {token:'proposal',title:'示例界面',uuid:'host',url:'db://assets/bundles/prefabs/views/demo/DemoView.prefab',
+                    strategy:'incremental',targets:[{id:'button',path:'主界面/关闭'}],layers:[{id:'layer',path:'设计/关闭'}],mappings:{layer:'button'},warnings:[],
+                    scale:1,session:{dirty:false,live:false},scan:{dir:'db://assets/textures/views/demo',exists:true,folders:[]},approved:[],
+                    changes:[{id:'x',path:'主界面/关闭',field:'x',before:120,after:130},{id:'y',path:'主界面/关闭',field:'y',before:200,after:202,conflict:true}]};
+                if(args[0]==='apply')return {count:1,url:'DemoView.prefab',created:[],backup:'local',allowReview:true};
+                if(args[0]==='review')return {token:'clean',items:[{key:'i1',url:'demo/old.png',status:'free',reason:'',references:[]},
+                        {key:'i2',url:'demo/used.png',status:'used',reason:'已引用',references:['Other.prefab']}]};
+                throw new Error('Unexpected optimization operation '+args[0]);
+            }
             if(message==='get-state')return{version:pkg.version,vault:{hasToken:true,persistent:true,backend:'browser fixture'},settings,document:null,fontAssets:fonts};
             if(message==='save-settings'){Object.assign(settings,args[0],{fontMap:{...args[0].fontMap}});return structuredClone(settings);}
             if(message==='get-batch-state')return{items:queue,lastResult};
@@ -89,6 +100,23 @@ async function main() {
         page.on('pageerror', (error) => errors.push(error.message));
         await page.goto(`http://127.0.0.1:${server.address().port}`);
         await page.waitForLoadState('networkidle'); await page.evaluate(() => window.ready);
+        await page.locator('#mode-optimize').click();
+        await page.getByRole('button',{name:'读取并对照最新预制体'}).click();
+        for(const width of [650,420]) {
+            await page.setViewportSize({width,height:860});
+            assert.equal(await page.evaluate(()=>q('#optimization').scrollWidth<=q('#optimization').clientWidth),true,'optimization width');
+            await page.screenshot({path:join(temp,'opt-'+width+'.png')});
+        }
+        await page.locator('#opt-body').getByRole('button',{name:'位置',exact:true}).click();
+        assert.equal(await page.locator('.opt-rows input:checked').count(),1,'skip conflict on quick selection');
+        await page.getByRole('button',{name:'检查已选变化'}).click();
+        await page.getByRole('button',{name:'确认更新预制体'}).click();
+        await page.getByRole('button',{name:'检查旧图引用'}).click();
+        assert.equal(await page.locator('#opt-body input[type=checkbox]').count(),1,'used images cannot be selected');
+        assert.equal(await page.getByRole('button',{name:'删除已选旧图'}).isDisabled(),true,'must opt in to delete');
+        await page.getByRole('button',{name:'保留全部并结束'}).click();
+        await page.locator('#mode-create').click();
+        await page.setViewportSize({width:650,height:860});
         await page.locator('#add-batch-source').click();
         await page.waitForFunction(() => q('#batch-source-list').children.length === 3 && q('#app').dataset.workflowBusy === 'false');
         const savedFont = 'db://assets/fonts/Saved_Inter_Not_Ready.ttf';

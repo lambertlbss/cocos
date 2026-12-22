@@ -74,9 +74,11 @@ import {
 import { TokenVault } from './security/token-vault';
 import { FigmaImporterMcpApi, type McpNodeNamePatch } from './mcp-api';
 import { McpBridgeServer } from './mcp-bridge/server';
-import { RoundtripService } from './roundtrip/service';
+import { RoundtripService, editorRoundtripTargetSafety } from './roundtrip/service';
 import { recoverInterruptedTransactions } from './roundtrip/recovery';
 import { editorReimporter } from './roundtrip/transaction';
+import { OptimizationService } from './optimization/service';
+import { assertOrdinary, exclusive } from './optimization/store';
 import {
     DEFAULT_SETTINGS,
     type DocumentSession,
@@ -109,6 +111,19 @@ import type {
 
 const vault = new TokenVault(packageJSON.name);
 const importReviews = new ImportReviewService();
+const optimization = new OptimizationService({
+    api: () => client(),
+    open: waitForOpenedPrefab,
+    async management(uuid) {
+        const pending = await getPendingPrefabSyncs();
+        if (Object.values(pending).some(item=>item.prefabUuid===uuid)) throw new Error('普通导入仍有未完成的任务，请先核对。');
+        const sources = new Set(Object.entries(await getPrefabBindings()).filter(([,value])=>value===uuid).map(([key])=>key));
+        const original = await loadPrefabRecord(uuid);
+        if (original) sources.add(original.sourceHash);
+        if (sources.size>1) throw new Error('普通导入来源记录冲突，请先核对。');
+        return [...sources][0] ?? null;
+    },
+});
 let applyingImportReview = false;
 let activeDocument: DocumentSession | null = null;
 let activeController: AbortController | null = null;
@@ -341,6 +356,12 @@ async function roundtripService(signal?: AbortSignal): Promise<RoundtripService>
         client: await client(signal),
         projectRoot: Editor.Project.path,
         creatorVersion,
+        targetSafety: {
+            async check(uuid) {
+                await assertOrdinary(uuid);
+                return editorRoundtripTargetSafety.check(uuid);
+            },
+        },
     });
 }
 
@@ -2143,6 +2164,7 @@ async function prepareLinkedFramePrefab(
     }
     const targetUuid = targetPlan.targetUuid;
     if (targetUuid) {
+        await assertOrdinary(targetUuid);
         let targetInfo = pendingInfo?.uuid === targetUuid
             ? pendingInfo
             : await queryPrefabAsset(targetUuid);
@@ -2224,6 +2246,7 @@ async function prepareLinkedFramePrefab(
         return { info, record };
     }
     info = await waitForPrefabAsset(prefabUrl, info.uuid);
+    await assertOrdinary(info.uuid);
     const record = await verifiedPrefabRecord(info, sourceHash);
     await setPrefabBinding(sourceHash, info.uuid);
     return { info, record };
@@ -2378,16 +2401,38 @@ export async function preflightPrefabReferences(
     return prefabs;
 }
 
-async function performImport(request: ImportRequest, operationOwner: string | null = null, options: {
+async function checkOrdinaryOutput(doc: DocumentSession, decisions: Map<string,Decision>, settings: ImportSettings): Promise<void> {
+    if (!doc.sourceNodeId || doc.roots.length !== 1) {
+        if (doc.roots.some(root=>root.optimizationFrame)) throw new Error('请在老界面优化中读取单个 Frame。');
+        return;
+    }
+    const source = figmaFrameSourceHash(doc.fileKey,doc.sourceNodeId);
+    const root = doc.roots[0];
+    const name = decisionForNode(root,decisions).name || root.name || doc.fileName;
+    const target = await queryPrefabAsset('db://assets/'+new AssetWriter(settings.prefabFolder).folder+'/'+sanitizeAssetName(name)+'.prefab');
+    const keys = [(await getPrefabBindings())[source],(await getPendingPrefabSyncs())[source]?.prefabUuid,target?.uuid];
+    if (root.optimizationFrame && keys.some(Boolean)) {
+        throw new Error('此 Frame 来自旧预制体。请切换至「老界面优化」，独立新建仅允许全新来源及空闲路径。');
+    }
+    for (const uuid of keys) if (uuid) await assertOrdinary(uuid);
+}
+
+interface ImportOptions {
     document?: DocumentSession; preserveReviews?: boolean; silentReview?: boolean;
     prefabs?: ReadonlyMap<string, PrefabAssetSpec>;
-} = {}): Promise<SceneImportResult> {
+}
+async function performImport(request: ImportRequest, operationOwner: string | null = null, options: ImportOptions = {}): Promise<SceneImportResult> {
+    const controller = beginOperation(operationOwner);
+    try { return await exclusive(()=>performLockedImport(request,controller,options)); }
+    finally { finishOperation(controller); }
+}
+
+async function performLockedImport(request: ImportRequest, controller: AbortController, options: ImportOptions): Promise<SceneImportResult> {
     const sourceDocument = options.document ?? activeDocument;
     if (!sourceDocument) {
         throw new Error('请先读取 Figma 文件。');
     }
     const importSettings = safeSettings(request.settings);
-    const controller = beginOperation(operationOwner);
     const trace = diagnosticStart('导入任务', { roots: sourceDocument.roots.map((node) => ({ id: node.id, name: node.name })) });
     try {
         await saveSettings(importSettings);
@@ -2395,6 +2440,7 @@ async function performImport(request: ImportRequest, operationOwner: string | nu
         const decisions = decisionMap(request.overrides, sourceDocument.tree);
         const document = withCommonListReplacements(sourceDocument, decisions);
         const prefabs = options.prefabs ?? await preflightPrefabReferences(document, decisions, importSettings, controller.signal);
+        await checkOrdinaryOutput(document, decisions, importSettings);
         const reviewDocument = sourceDocument;
         importReviews.invalidate(options.preserveReviews ? { preserveHistory: true } : undefined);
         const reviewRecorder = new ImportReviewRecorder();
@@ -2564,7 +2610,6 @@ async function performImport(request: ImportRequest, operationOwner: string | nu
         });
         throw error;
     } finally {
-        finishOperation(controller);
         trace.event('后台任务已释放');
     }
 }
@@ -2793,10 +2838,15 @@ async function importBatch(request: BatchImportRequest): Promise<BatchImportResu
         const batchPrefabUrls = entries.map((entry) => 'db://assets/' + folder + '/' + sanitizeAssetName(entry.name) + '.prefab');
         const batchPrefabUuids = entries.flatMap((entry) => [bindings[entry.item.id], pendingPrefabs[entry.item.id]?.prefabUuid])
             .filter((uuid): uuid is string => Boolean(uuid));
+        for (const uuid of batchPrefabUuids) await assertOrdinary(uuid);
         for (const entry of entries) {
             const url = 'db://assets/' + folder + '/' + sanitizeAssetName(entry.name) + '.prefab';
             const info = await queryPrefabAsset(url);
+            if (entry.document.roots[0]?.optimizationFrame && (info || bindings[entry.item.id] || pendingPrefabs[entry.item.id])) {
+                throw new Error('已标记的老界面不能通过批量导入覆盖原文件。');
+            }
             if (!info) continue;
+            await assertOrdinary(info.uuid);
             let record = await loadPrefabRecord(info.uuid);
             const pending = pendingPrefabs[entry.item.id];
             if (!record && pending?.prefabUuid === info.uuid && await storedPrefabMatchesRecord(info, pending.record)) {
@@ -2895,6 +2945,14 @@ async function getNodePreview(nodeId: string): Promise<{ url: string }> {
 }
 
 export const methods: Record<string, (...args: any[]) => any> = {
+    async optimizePrefab(action: string, input: Parameters<OptimizationService['request']>[1]) {
+        if (roundtripRecoveryBlocker && !['preview','targets','invalidate','restoreInfo'].includes(action)) {
+            throw new Error(roundtripRecoveryBlocker);
+        }
+        const controller = beginOperation();
+        try { return await optimization.request(action, input); }
+        finally { finishOperation(controller); }
+    },
     getImportReview(id?: string) { return importReviews.get(id); },
     resolveBatchSource,
     activateBatchItem,
@@ -2907,7 +2965,13 @@ export const methods: Record<string, (...args: any[]) => any> = {
         if (activeController) throw new Error('请等待当前导入或 Figma 预览完成。');
         const controller = beginOperation();
         applyingImportReview = true;
-        try { return await importReviews.apply(id, removedIds); }
+        try {
+            return await exclusive(async()=>{
+                const target = importReviews.get(id)?.after?.targetUuid;
+                if (target) await assertOrdinary(target);
+                return importReviews.apply(id, removedIds);
+            });
+        }
         finally { applyingImportReview = false; finishOperation(controller); }
     },
     async getImportReviewSourcePreview(id: string, assetId: string, nodeId: string) {
@@ -3019,7 +3083,7 @@ export const methods: Record<string, (...args: any[]) => any> = {
         if (roundtripRecoveryBlocker) throw new Error(roundtripRecoveryBlocker);
         const controller = beginRoundtripOperation();
         try {
-            return await (await roundtripService(controller.signal)).apply(previewToken);
+            return await exclusive(async()=> (await roundtripService(controller.signal)).apply(previewToken));
         } finally {
             finishRoundtripOperation(controller);
         }
@@ -3097,6 +3161,7 @@ export async function load(): Promise<void> {
 }
 
 export function unload(): void {
+    optimization.invalidate();
     if (activeBatch) activeBatch.stopRequested = true;
     batchDocuments.clear();
     lastBatchResult = undefined;

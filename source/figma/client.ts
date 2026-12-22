@@ -275,7 +275,7 @@ export class FigmaClient {
     }
 
     async getFile(fileKey: string): Promise<Record<string, unknown>> {
-        return this.json(`/v1/files/${encodeURIComponent(fileKey)}?geometry=paths`);
+        return this.json(`/v1/files/${encodeURIComponent(fileKey)}?geometry=paths&plugin_data=shared`);
     }
 
     /** Round-trip always reads the complete current file and explicitly requests shared plugin data. */
@@ -285,7 +285,18 @@ export class FigmaClient {
 
     async getNode(fileKey: string, nodeId: string): Promise<Record<string, unknown>> {
         const ids = encodeURIComponent(nodeId);
-        return this.json(`/v1/files/${encodeURIComponent(fileKey)}/nodes?ids=${ids}&geometry=paths`);
+        return this.json(`/v1/files/${encodeURIComponent(fileKey)}/nodes?ids=${ids}&geometry=paths&plugin_data=shared`);
+    }
+
+    /** Read only the selected copy and all of its descendants, including cross-plugin metadata. */
+    async optimizationFrame(fileKey: string, nodeId: string): Promise<Record<string, unknown>> {
+        const query = new URLSearchParams({ ids: nodeId, geometry: 'paths', plugin_data: 'shared' });
+        const payload = await this.json<{ nodes?: Record<string, { document?: Record<string, unknown> } | null> }>(
+            `/v1/files/${encodeURIComponent(fileKey)}/nodes?${query}`,
+        );
+        const frame = payload.nodes?.[nodeId]?.document;
+        if (!frame || frame.id !== nodeId || frame.type !== 'FRAME') throw new Error('请复制并粘贴单个界面根 Frame 的链接。');
+        return frame;
     }
 
     /** Published component metadata identifies its actual source file and node. */

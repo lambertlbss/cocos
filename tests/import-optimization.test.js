@@ -483,13 +483,13 @@ test('icon instances share an IMAGE named after their main component and retain 
     const doc = parseDocument({ nodes: { '1:1': {
         components: { '10:1': { name: 'SharedShop', remote: true } },
         document: { id: '1:1', type: 'FRAME', name: 'Shop', absoluteBoundingBox: box, children: [
-            icon('1:2', 'icon_crossarena_shop'), icon('1:3', 'icon_toolbar_shop'),
+            icon('1:2', 'icon_sample_shop'), icon('1:3', 'icon_toolbar_shop'),
         ] },
     } } }, 'url', 'file', '1:1');
     const decisions = automaticDecisions(doc.roots);
     decisions.get('1:3').name = 'ToolbarShop';
     f.fillBytes.set('shop-pixels', bitmap(60));
-    registerLocal(f, 'icon_crossarena_shop', { uuid: 'old-instance-name' });
+    registerLocal(f, 'icon_sample_shop', { uuid: 'old-instance-name' });
     registerLocal(f, 'main3_btn_enter_shangdian', { uuid: 'leaf-name' });
 
     const { assets } = await f.runDocument(doc, decisions);
@@ -498,7 +498,7 @@ test('icon instances share an IMAGE named after their main component and retain 
     assert.equal(assets.get('1:2'), assets.get('1:3'));
     const plan = compileImportPlan(doc.roots, decisions);
     const scene = makeSpec(doc.roots[0], undefined, decisions, plan, doc.nodeById, assets, new Map(), true);
-    assert.deepEqual(scene.children.map((node) => node.name), ['icon_crossarena_shop', 'ToolbarShop']);
+    assert.deepEqual(scene.children.map((node) => node.name), ['icon_sample_shop', 'ToolbarShop']);
     for (const child of scene.children) {
         assert.equal(child.planReason, 'prefix-merge');
         assert.equal(child.sprite.url, f.writes[0].url);
@@ -514,7 +514,7 @@ test('a variant IMAGE reuses the clean local name and keeps the instance name in
     const doc = parseDocument({
         components: { shop: { name: `Property 1=${name}`, componentSetId: 'icons', remote: true } },
         document: { children: [{ id: 'frame', type: 'FRAME', name: 'Shop', absoluteBoundingBox: box, children: [
-            { id: 'icon', type: 'INSTANCE', componentId: 'shop', name: 'icon_crossarena_shop', absoluteBoundingBox: box,
+            { id: 'icon', type: 'INSTANCE', componentId: 'shop', name: 'icon_sample_shop', absoluteBoundingBox: box,
                 children: [{ id: 'leaf', name, type: 'RECTANGLE', absoluteBoundingBox: box,
                     fills: [{ type: 'IMAGE', imageRef: 'shop-pixels' }] }] },
         ] }] },
@@ -528,7 +528,7 @@ test('a variant IMAGE reuses the clean local name and keeps the instance name in
     assert.deepEqual(f.writes, []);
     const scene = makeSpec(doc.roots[0], undefined, decisions, compileImportPlan(doc.roots, decisions),
         doc.nodeById, assets, new Map(), true);
-    assert.equal(scene.children[0].name, 'icon_crossarena_shop');
+    assert.equal(scene.children[0].name, 'icon_sample_shop');
     assert.equal(scene.children[0].sprite.uuid, clean.uuid);
 });
 

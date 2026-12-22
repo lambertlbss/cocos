@@ -141,6 +141,7 @@ export interface FigmaTextStyle {
 }
 
 export interface FigmaNode {
+    optimizationFrame?: boolean;
     id: string;
     name: string;
     type: string;

@@ -249,6 +249,7 @@ export function parseNode(value: unknown, components: ComponentMetadata = {}): F
     return {
         id,
         name: stringValue(input.name, DEFAULT_NODE_NAME),
+        ...(record(record(input.sharedPluginData).cocosPrefabSync).root ? { optimizationFrame: true } : {}),
         type: stringValue(input.type, 'FRAME'),
         visible: booleanValue(input.visible, true),
         children: arrayValue(input.children)

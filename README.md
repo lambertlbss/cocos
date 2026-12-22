@@ -1,5 +1,19 @@
 # Figma Importer for Cocos Creator
 
+### 1.0.85 · 2026-12-22 老界面优化
+
+完整重启 Creator。面板顶部可以选择「新界面导入」或「老界面优化」。要改已有 Prefab，请配合 Cocos → Figma 插件 0.20.0 使用。
+
+1. 在 Creator 保存目标。在 Figma 端重新选择当前 Cocos 项目目录和对应的 `.prefab`，插件会核对同路径的 `.prefab.meta`。需要保留原稿时，先取消勾选「更新带 Figma 同步标记的原节点」，再还原到 Figma。
+2. 选中整个 Frame，用「检查选区与重复」和「创建设计副本」。在副本上移动节点、调整尺寸或替换图片填充。可以保留图层原名。重复复制了某个按钮时，先检查归属。重做按钮可以使用「继承原节点」。
+3. 将单个副本的 Frame 链接粘贴到 Creator 的「老界面优化」，点击「读取并对照最新预制体」。历史稿缺少标记时，手选目标 Prefab 和对应的图层、节点。曾经由普通导入管理的 Prefab 要单独确认交接，交接后普通导入、批量和 MCP 的旧绑定只读。
+4. 核对目标路径、属性前后值和换图路径。默认「增量更新」只考虑本轮设计改动，每次都重新读最新保存的 Cocos 内容。需要按当前设计稿逐项对齐时选「跟随当前设计稿」。仅勾选希望写入的项，点击「确认更新预制体」。未打开的目标在后台更新成功后自动打开。若只打开失败，可单独重试打开。
+5. 换图优先在选定的真实目录里复用兼容的图片，重名且不兼容时另存，保留原图与 Meta。例如 `views/demo` 的静态图片默认直接放入 `db://assets/textures/views/demo`。完成后可直接结束。清理只列本次换下的旧图，默认不选。确认没有动态加载、同事未提交的引用等风险后，再逐张勾选并确认删除。
+
+已在编辑器中打开的目标通过编辑器更新，为保护撤销历史，本次旧图仅报告。来源不唯一、切片归属不清、复杂裁切或布局无法核实时会提示并跳过相关项。恢复时在「老界面优化」选中目标，点击「恢复选中预制体的上次更新」。每个 Prefab 每台机器只保留一次恢复机会，恢复前会检查期间是否又被修改，新建图片不会随恢复自动删除。
+
+团队共享项目根下的 `figma-data/roundtrip/`。本机的恢复资料、目录偏好和操作锁放在 `temp/figma-importer/`，清空该目录会丢失本机恢复能力。
+
 ### 1.0.84 · 2026-12-21 按文字对齐设置锚点
 
 文字锚点的 X 随左对齐、居中、右对齐分别取 `0`、`0.5`、`1`。自动宽度 Label 的 Y 固定为 `0.5`。自动换行 Label 和 RichText 的 Y 随顶部、居中、底部对齐分别取 `1`、`0.5`、`0`。
@@ -22,7 +36,7 @@
 
 Figma 组件实例作为图片导入时，插件用母组件名匹配本地素材、查找已有图片和命名新图片。取不到母组件名时用画框中的实例名。Cocos 节点仍保留画框中的实例名，插件内的手动改名仍然有效。
 
-例如，母组件叫 `SharedShop`，画框中的两个实例叫 `icon_crossarena_shop` 和 `icon_toolbar_shop`。整层导入后，两个节点保留各自名称，共用 `SharedShop` 图片。单独导入内部图层时，按该图层自身的规则命名。
+例如，母组件叫 `SharedShop`，画框中的两个实例叫 `icon_sample_shop` 和 `icon_toolbar_shop`。整层导入后，两个节点保留各自名称，共用 `SharedShop` 图片。单独导入内部图层时，按该图层自身的规则命名。
 
 完整重启 Creator，重新读取设计并导入后生效。插件不会批量重命名或删除旧图。若同一母组件的不同实例需要显示不同图片，请使用不同资源名的母组件，同名图片会共用一份。
 
@@ -62,7 +76,7 @@ prefab=CommonItemIcon
 - 迁移时先填写组件描述，再删除不再使用的 `prefab` TEXT 属性，才能解除该未绑定属性导致的 Figma `Invalid assets`。仅把旧属性留空会禁用描述引用。跨文件组件库需发布后，在使用方文件接收组件更新，再在插件中重新读取设计；已有批量条目需先移除再重新添加。插件不会额外请求远端尚未发布的描述。
 - 名称匹配、原 UUID 关联、内部子树保留以及普通引用 Scale / `Popup` 前缀根宽高规则沿用现有流程。该入口只识别要引用的现有 Cocos Prefab，不自动把 Figma 主组件内部改动同步到源 Prefab。
 
-更新扩展后完整重启 Creator，再重新读取并导入。本轮完整 `npm test` 693/693，含类型、构建及 Cocos/MCP 分发检查；已同步 AJ 工程，66 个运行文件 SHA-256 校验一致。Figma 库发布、使用方接收更新和业务工程导入仍需实际验收。
+更新扩展后完整重启 Creator，再重新读取并导入。本轮完整 `npm test` 693/693，含类型、构建及 Cocos/MCP 分发检查。Figma 库发布、使用方接收更新和业务工程导入仍需实际验收。
 
 ### 1.0.67 · 2026-11-13 Button ZoomScale 1.15 与 Figma 母组件倍率
 
@@ -329,7 +343,9 @@ Figma 中手动配置了非空 Export 设置的非文字节点，会被视为设
 
 可安全表达的 Figma Auto Layout 会映射为 Cocos `Layout`。混合绝对定位、尺寸不一致的 Wrap/Grid 保留为 `Node` 和绝对几何。Figma 的裁剪和滚动设置不再自动创建运行时组件，普通容器的纯色填充、描边也不再由 `Graphics` 绘制。旧版手动选择的 `ScrollView` 按「自动」处理。Figma Constraints 暂不自动映射为 `Widget`，导入后可在 Cocos 中手动配置。
 
-## Round-trip 回写原 Prefab（开发分支）
+## 旧版 Round-trip 回写实验（v1，面板入口已关闭）
+
+以下仅供维护旧协议时查阅。使用「老界面优化」请按文首 1.0.85 的步骤操作。
 
 Round-trip 是与“导入到场景/创建新 Prefab”完全隔离的安全路径。它只读取由配套 Cocos → Figma 插件写入的 `cocosfigmabridge` Shared Plugin Data，并对导出时 Baseline、Figma 当前状态和 Cocos 当前 Prefab 做逐字段三方合并。
 
@@ -371,6 +387,6 @@ npm test
 
 `npm run build` 会先清理旧 `dist` 和 `mcp-dist`，再编译 Cocos 扩展并生成 Node 18+ 可直接运行的单文件 MCP bundle。发布修改时必须把新的 `dist`、`mcp-dist` 与源码一起提交，保证仓库始终可直接安装和连接。
 
-本机每次更新并验证通过后，执行 `npm run deploy:local` 同步到 `D:\projectAJ\client\trunk\extensions\figma-importer-cocos`。该目录只保留运行文件和许可证，部署用 package.json 去掉开发脚本及 devDependencies；旧内容备份到仓库忽略目录 `node_modules/.local-deploy/`，不放入引擎插件目录。执行 `npm run deploy:local -- -VerifyOnly` 可重新核对文件清单和 SHA-256。更新后完整重启 Creator。
+只安装运行文件时，复制 `package.json`、`dist/`、`static/`、`i18n/`、`mcp-dist/`、`LICENSE` 和 `THIRD-PARTY-NOTICES.txt` 到目标扩展目录。覆盖前备份原扩展，完成后完整重启 Creator。
 
 测试覆盖 Figma URL、全页面解析、缺失边界保护、Cocos 节点类型分析、安全 Auto Layout 降级、真实尺寸三/九宫边界、本地同名资源、内部缓存、Token 安全、渐变 SVG、MCP 会话/鉴权以及节点改名合并。

@@ -330,7 +330,7 @@ test('recognizes structured names and stable Cocos semantic roles', () => {
         'UI_panel_bg',
         'view',
         'content',
-        'panel_公会红包',
+        'panel_示例红包',
         'txt_规则详情',
     ]) {
         assert.equal(isStructuredNodeName(name), true, name);
@@ -631,7 +631,7 @@ test('does not flatten structured, hidden-noise, root, or explicitly scrolling c
 });
 
 test('merges icon_ and img_ visual resources regardless of structured children and text', () => {
-    for (const name of ['icon_reward', 'IMG_reward', ' img_公会_红包 ']) {
+    for (const name of ['icon_reward', 'IMG_reward', ' img_示例_红包 ']) {
         const resource = node({
             id: `prefix:${name}`,
             name,
